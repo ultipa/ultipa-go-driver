@@ -142,7 +142,7 @@ func TestDegreeWithFloatWeight(t *testing.T) {
 
 	// Test: degree without weight (baseline)
 	t.Run("degree_no_weight", func(t *testing.T) {
-		resp, err := noAuthClient.Gql(ctx, `CALL algo.degree() YIELD node, degree`, qc)
+		resp, err := noAuthClient.Gql(ctx, `CALL algo.degree() YIELD nodeId, degree, weightScores`, qc)
 		if err != nil {
 			t.Fatalf("degree without weight failed: %v", err)
 		}
@@ -158,8 +158,8 @@ func TestDegreeWithFloatWeight(t *testing.T) {
 	t.Run("degree_float32_weight", func(t *testing.T) {
 		// Try different parameter names
 		queries := []string{
-			`CALL algo.degree({weightProperty: 'weight_f32'}) YIELD node, degree`,
-			`CALL algo.degree({weight: 'weight_f32'}) YIELD node, degree`,
+			`CALL algo.degree({weightProperty: 'weight_f32'}) YIELD nodeId, degree, weightScores`,
+			`CALL algo.degree({weight: 'weight_f32'}) YIELD nodeId, degree, weightScores`,
 		}
 		for _, q := range queries {
 			resp, err := noAuthClient.Gql(ctx, q, qc)
@@ -182,8 +182,8 @@ func TestDegreeWithFloatWeight(t *testing.T) {
 	// Test: degree with float64 weight property
 	t.Run("degree_float64_weight", func(t *testing.T) {
 		queries := []string{
-			`CALL algo.degree({weightProperty: 'weight_f64'}) YIELD node, degree`,
-			`CALL algo.degree({weight: 'weight_f64'}) YIELD node, degree`,
+			`CALL algo.degree({weightProperty: 'weight_f64'}) YIELD nodeId, degree, weightScores`,
+			`CALL algo.degree({weight: 'weight_f64'}) YIELD nodeId, degree, weightScores`,
 		}
 		for _, q := range queries {
 			resp, err := noAuthClient.Gql(ctx, q, qc)
@@ -335,7 +335,10 @@ func TestDegreeWeightParamTypes(t *testing.T) {
 		}
 		t.Logf("weight='w_int' (int64 values: 10, 20, 5)")
 		for _, row := range resp.Rows {
-			nid, _ := row.Get(0); deg, _ := row.Get(1); sc, _ := row.Get(2); ws, _ := row.Get(3)
+			nid, _ := row.Get(0)
+			deg, _ := row.Get(1)
+			sc, _ := row.Get(2)
+			ws, _ := row.Get(3)
 			t.Logf("  nodeId=%v, degree=%v(%T), score=%v(%T), weightScores=%v", nid, deg, deg, sc, sc, ws)
 		}
 	})
@@ -348,7 +351,10 @@ func TestDegreeWeightParamTypes(t *testing.T) {
 		}
 		t.Logf("weight='w_f32' (float32 values: 1.5, 3.2, 0.9)")
 		for _, row := range resp.Rows {
-			nid, _ := row.Get(0); deg, _ := row.Get(1); sc, _ := row.Get(2); ws, _ := row.Get(3)
+			nid, _ := row.Get(0)
+			deg, _ := row.Get(1)
+			sc, _ := row.Get(2)
+			ws, _ := row.Get(3)
 			t.Logf("  nodeId=%v, degree=%v(%T), score=%v(%T), weightScores=%v", nid, deg, deg, sc, sc, ws)
 		}
 	})
@@ -361,7 +367,10 @@ func TestDegreeWeightParamTypes(t *testing.T) {
 		}
 		t.Logf("weight='w_f64' (float64 values: 2.7, 4.8, 0.3)")
 		for _, row := range resp.Rows {
-			nid, _ := row.Get(0); deg, _ := row.Get(1); sc, _ := row.Get(2); ws, _ := row.Get(3)
+			nid, _ := row.Get(0)
+			deg, _ := row.Get(1)
+			sc, _ := row.Get(2)
+			ws, _ := row.Get(3)
 			t.Logf("  nodeId=%v, degree=%v(%T), score=%v(%T), weightScores=%v", nid, deg, deg, sc, sc, ws)
 		}
 	})
@@ -374,7 +383,10 @@ func TestDegreeWeightParamTypes(t *testing.T) {
 		}
 		t.Logf("weight=['w_int', 'w_f32', 'w_f64'] (multi-weight)")
 		for _, row := range resp.Rows {
-			nid, _ := row.Get(0); deg, _ := row.Get(1); sc, _ := row.Get(2); ws, _ := row.Get(3)
+			nid, _ := row.Get(0)
+			deg, _ := row.Get(1)
+			sc, _ := row.Get(2)
+			ws, _ := row.Get(3)
 			t.Logf("  nodeId=%v, degree=%v(%T), score=%v(%T), weightScores=%v", nid, deg, deg, sc, sc, ws)
 		}
 	})
@@ -387,7 +399,10 @@ func TestDegreeWeightParamTypes(t *testing.T) {
 		}
 		t.Logf("weight=['w_f32', 'w_f64'] (float-only multi-weight)")
 		for _, row := range resp.Rows {
-			nid, _ := row.Get(0); deg, _ := row.Get(1); sc, _ := row.Get(2); ws, _ := row.Get(3)
+			nid, _ := row.Get(0)
+			deg, _ := row.Get(1)
+			sc, _ := row.Get(2)
+			ws, _ := row.Get(3)
 			t.Logf("  nodeId=%v, degree=%v(%T), score=%v(%T), weightScores=%v", nid, deg, deg, sc, sc, ws)
 		}
 	})

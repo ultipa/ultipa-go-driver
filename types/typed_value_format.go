@@ -340,14 +340,22 @@ func formatYearToMonth(months int32) string {
 	return result
 }
 
-func formatDayToSecond(seconds int64, nanoseconds uint32) string {
+func formatDayToSecond(seconds int64, nanoseconds int32) string {
 	if seconds == 0 && nanoseconds == 0 {
 		return "PT0S"
 	}
-	negative := seconds < 0
-	absSecs := uint64(seconds)
-	if negative {
+	negative := seconds < 0 || nanoseconds < 0
+	var absSecs uint64
+	if seconds < 0 {
 		absSecs = uint64(-seconds)
+	} else {
+		absSecs = uint64(seconds)
+	}
+	var absNanos uint32
+	if nanoseconds < 0 {
+		absNanos = uint32(-int64(nanoseconds))
+	} else {
+		absNanos = uint32(nanoseconds)
 	}
 	days := absSecs / 86400
 	rem := absSecs % 86400
@@ -363,7 +371,7 @@ func formatDayToSecond(seconds int64, nanoseconds uint32) string {
 	if days > 0 {
 		result += fmt.Sprintf("%dD", days)
 	}
-	if hours > 0 || minutes > 0 || secs > 0 || nanoseconds > 0 {
+	if hours > 0 || minutes > 0 || secs > 0 || absNanos > 0 {
 		result += "T"
 		if hours > 0 {
 			result += fmt.Sprintf("%dH", hours)
@@ -371,9 +379,9 @@ func formatDayToSecond(seconds int64, nanoseconds uint32) string {
 		if minutes > 0 {
 			result += fmt.Sprintf("%dM", minutes)
 		}
-		if secs > 0 || nanoseconds > 0 {
-			if nanoseconds > 0 {
-				result += fmt.Sprintf("%d.%sS", secs, formatNanos(nanoseconds))
+		if secs > 0 || absNanos > 0 {
+			if absNanos > 0 {
+				result += fmt.Sprintf("%d.%sS", secs, formatNanos(absNanos))
 			} else {
 				result += fmt.Sprintf("%dS", secs)
 			}
@@ -679,10 +687,12 @@ func parseDayToSecond(s string) (DayToSecond, error) {
 	}
 
 	signedSecs := int64(totalSeconds)
+	signedNanos := int32(totalNanos)
 	if negative {
 		signedSecs = -signedSecs
+		signedNanos = -signedNanos
 	}
-	return DayToSecond{Seconds: signedSecs, Nanoseconds: totalNanos}, nil
+	return DayToSecond{Seconds: signedSecs, Nanoseconds: signedNanos}, nil
 }
 
 // parseTimeComponents parses "HH:mm:ss" or "HH:mm:ss.nnnnnnnnn"

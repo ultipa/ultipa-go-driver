@@ -40,7 +40,8 @@ ax:Scientist owl:equivalentClass
 // (CREATE CLASS ... EQUIVALENT TO ... AND (... SOME ...)) DOES fire — with
 // identical instance data. If A=0 and B>=1, the bug is real and isolated to
 // the TTL parser.
-//   go test -tags integration -run TestP0_DefinedClass_TTLvsDDL -v ./tests/integration/
+//
+//	go test -tags integration -run TestP0_DefinedClass_TTLvsDDL -v ./tests/integration/
 func TestP0_DefinedClass_TTLvsDDL(t *testing.T) {
 	const (
 		addr = "127.0.0.1:60063"
@@ -53,6 +54,9 @@ func TestP0_DefinedClass_TTLvsDDL(t *testing.T) {
 		t.Fatalf("write ttl: %v", err)
 	}
 	ttlPath := "file://" + tmpFile
+	if serverURI := os.Getenv("QA_SERVER_TTL_PATH"); serverURI != "" {
+		ttlPath = serverURI
+	}
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatalf("dial: %v", err)

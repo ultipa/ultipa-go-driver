@@ -4,6 +4,7 @@ package integration
 
 import (
 	"context"
+	gqldb "github.com/ultipa/ultipa-go-driver/v6"
 	"os"
 	"strings"
 	"testing"
@@ -189,7 +190,7 @@ func TestNoAuth_QueryWithoutLogin(t *testing.T) {
 	defer cancel()
 
 	// Query should work without login on no-auth server
-	resp, err := noAuthClient.Gql(ctx, "MATCH (n) RETURN n LIMIT 1", nil)
+	resp, err := noAuthClient.Gql(ctx, "RETURN 1", &gqldb.QueryConfig{GraphName: "default"})
 	if err != nil {
 		// If graph not found, that's ok - the point is we can execute without auth
 		if strings.Contains(strings.ToLower(err.Error()), "not found") {

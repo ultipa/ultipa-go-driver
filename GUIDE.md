@@ -37,10 +37,12 @@ client, err := gqldb.NewClient(config)
 | Hosts | Server addresses | localhost:60061 |
 | Timeout | Query timeout | 30s |
 | MaxRecvSize | Max message size | 64MB |
-| PoolSize | Connection pool size | 10 |
+| PoolSize | Connections opened to each host (at most 64); each call goes over the ready one with the fewest calls running. Older releases ignored this setting and opened one connection: a large value set then now opens that many, up to 64 | number of CPUs, at most 8 |
 | RetryCount | How many times a read-only query is sent again while a fulltext index loads (code 5020); 0 turns it off | 3 |
 | RetryDelay | The wait before the first such retry; doubles each time, capped at 2 s | 100ms |
 | DisableUseGraph | Reject caller GQL that selects/replaces a graph | false |
+| InitialStreamWindowSize | HTTP/2 flow-control window per call, in bytes; 0 = default, negative = gRPC sizes it by probing, 1 to 65,535 refused (see the top-level GUIDE, "HTTP/2 flow-control windows") | 1 MiB |
+| InitialConnectionWindowSize | HTTP/2 flow-control window for the connection, in bytes; same rules, both fixed or both negative | 16 MiB |
 
 ### Multi-tenant graph pinning
 

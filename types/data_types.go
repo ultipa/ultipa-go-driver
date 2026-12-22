@@ -152,12 +152,12 @@ type YearToMonth struct {
 
 // DayToSecond represents a day-second interval.
 //
-// Seconds is signed (int64) so negative durations round-trip correctly.
-// The wire format encodes/decodes via uint64 bit pattern (little-endian),
-// which is identical to int64 on two's-complement hardware.
+// Seconds (int64) and Nanoseconds (int32) are both signed so negative
+// durations — including negative sub-second durations such as -PT0.5S
+// (Seconds=0, Nanoseconds=-500000000) — round-trip accurately on the wire.
 type DayToSecond struct {
 	Seconds     int64
-	Nanoseconds uint32
+	Nanoseconds int32
 }
 
 // Vector represents a float32 vector for embeddings.

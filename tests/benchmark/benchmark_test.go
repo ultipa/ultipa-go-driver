@@ -34,7 +34,7 @@ func getEnv(key, defaultValue string) string {
 }
 
 func TestMain(m *testing.M) {
-tos.Setenv("NO_PROXY", "192.168.1.100")
+	os.Setenv("NO_PROXY", "192.168.1.100")
 	config := gqldb.NewConfigBuilder().
 		Hosts(host).
 		Username(username).
@@ -71,7 +71,7 @@ func BenchmarkSimpleQuery(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, err := benchClient.GQL(ctx, "RETURN 1", nil)
+		_, err := benchClient.Gql(ctx, "RETURN 1", nil)
 		if err != nil {
 			b.Fatalf("Query failed: %v", err)
 		}
@@ -97,7 +97,7 @@ func BenchmarkHealthCheck(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		_, err := benchClient.HealthCheck(ctx)
+		_, err := benchClient.HealthCheck(ctx, "")
 		if err != nil {
 			b.Fatalf("HealthCheck failed: %v", err)
 		}
@@ -114,7 +114,7 @@ func BenchmarkQueryThroughput(b *testing.B) {
 	b.ResetTimer()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
-			_, err := benchClient.GQL(ctx, query, nil)
+			_, err := benchClient.Gql(ctx, query, nil)
 			if err != nil {
 				b.Errorf("Query failed: %v", err)
 			}
@@ -128,17 +128,22 @@ func BenchmarkNodeInsertSingle(b *testing.B) {
 	graphName := fmt.Sprintf("bench_insert_%d", time.Now().UnixNano())
 
 	// Setup
-	_, err := benchClient.GQL(ctx, fmt.Sprintf("CREATE GRAPH %s", graphName), nil)
+	_, err := benchClient.Gql(ctx, fmt.Sprintf("CREATE GRAPH %s", graphName), nil)
 	if err != nil {
 		b.Skipf("Cannot create test graph: %v", err)
 		return
 	}
-	defer benchClient.GQL(ctx, fmt.Sprintf("DROP GRAPH %s", graphName), nil)
+	defer benchClient.Gql(ctx, fmt.Sprintf("DROP GRAPH %s", graphName), nil)
+	session, err := benchClient.StartBulkImport(ctx, graphName, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer benchClient.EndBulkImport(ctx, session.SessionID)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		node := gqldb.NewNodeData("BenchNode").WithProperty("id", int64(i))
-		_, err := benchClient.InsertNodesBatchAuto(ctx, graphName, "BenchNode", []gqldb.NodeData{node})
+		node := &gqldb.NodeData{Labels: []string{"BenchNode"}, Properties: map[string]interface{}{"id": int64(i)}}
+		_, err := benchClient.InsertNodesBatchAuto(ctx, graphName, []*gqldb.NodeData{node}, &gqldb.InsertNodesConfig{BulkImportSessionID: session.SessionID})
 		if err != nil {
 			b.Errorf("Insert failed: %v", err)
 		}
@@ -152,20 +157,25 @@ func BenchmarkNodeInsertBatch(b *testing.B) {
 	batchSize := 100
 
 	// Setup
-	_, err := benchClient.GQL(ctx, fmt.Sprintf("CREATE GRAPH %s", graphName), nil)
+	_, err := benchClient.Gql(ctx, fmt.Sprintf("CREATE GRAPH %s", graphName), nil)
 	if err != nil {
 		b.Skipf("Cannot create test graph: %v", err)
 		return
 	}
-	defer benchClient.GQL(ctx, fmt.Sprintf("DROP GRAPH %s", graphName), nil)
+	defer benchClient.Gql(ctx, fmt.Sprintf("DROP GRAPH %s", graphName), nil)
+	session, err := benchClient.StartBulkImport(ctx, graphName, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer benchClient.EndBulkImport(ctx, session.SessionID)
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		nodes := make([]gqldb.NodeData, batchSize)
+		nodes := make([]*gqldb.NodeData, batchSize)
 		for j := 0; j < batchSize; j++ {
-			nodes[j] = gqldb.NewNodeData("BenchNode").WithProperty("id", int64(i*batchSize+j))
+			nodes[j] = &gqldb.NodeData{Labels: []string{"BenchNode"}, Properties: map[string]interface{}{"id": int64(i*batchSize + j)}}
 		}
-		_, err := benchClient.InsertNodesBatchAuto(ctx, graphName, "BenchNode", nodes)
+		_, err := benchClient.InsertNodesBatchAuto(ctx, graphName, nodes, &gqldb.InsertNodesConfig{BulkImportSessionID: session.SessionID})
 		if err != nil {
 			b.Errorf("Batch insert failed: %v", err)
 		}
@@ -180,7 +190,7 @@ func BenchmarkLargeResultSet(b *testing.B) {
 	ctx := context.Background()
 
 	// First check if we have enough data
-	response, err := benchClient.GQL(ctx, "MATCH (n) RETURN count(n) AS cnt", nil)
+	response, err := benchClient.Gql(ctx, "MATCH (n) RETURN count(n) AS cnt", nil)
 	if err != nil {
 		b.Skipf("Cannot query database: %v", err)
 		return
@@ -198,14 +208,14 @@ func BenchmarkLargeResultSet(b *testing.B) {
 
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				response, err := benchClient.GQL(ctx, query, nil)
+				response, err := benchClient.Gql(ctx, query, nil)
 				if err != nil {
 					b.Errorf("Query failed: %v", err)
 					continue
 				}
 
 				count := 0
-				for range response.Rows() {
+				for range response.Rows {
 					count++
 				}
 			}
@@ -232,7 +242,7 @@ func BenchmarkConcurrentConnections(b *testing.B) {
 					defer wg.Done()
 					ctx := context.Background()
 					for i := 0; i < queries; i++ {
-						_, err := benchClient.GQL(ctx, "RETURN 1", nil)
+						_, err := benchClient.Gql(ctx, "RETURN 1", nil)
 						if err != nil {
 							b.Errorf("Query failed: %v", err)
 						}
@@ -254,7 +264,7 @@ func BenchmarkMemoryAllocation(b *testing.B) {
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
-		response, err := benchClient.GQL(ctx, "RETURN 1 AS a, 2 AS b, 3 AS c", nil)
+		response, err := benchClient.Gql(ctx, "RETURN 1 AS a, 2 AS b, 3 AS c", nil)
 		if err != nil {
 			b.Fatalf("Query failed: %v", err)
 		}
@@ -275,17 +285,17 @@ func BenchmarkTransactionOverhead(b *testing.B) {
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		tx, err := benchClient.BeginTransaction(ctx, true) // read-only
+		tx, err := benchClient.BeginTransaction(ctx, graph, true, 30) // read-only
 		if err != nil {
 			b.Fatalf("Begin transaction failed: %v", err)
 		}
 
-		_, err = tx.GQL(ctx, "RETURN 1", nil)
+		_, err = benchClient.Gql(ctx, "RETURN 1", &gqldb.QueryConfig{TransactionID: tx.ID, GraphName: graph})
 		if err != nil {
 			b.Errorf("Transaction query failed: %v", err)
 		}
 
-		err = tx.Commit(ctx)
+		_, err = benchClient.Commit(ctx, tx.ID)
 		if err != nil {
 			b.Errorf("Commit failed: %v", err)
 		}

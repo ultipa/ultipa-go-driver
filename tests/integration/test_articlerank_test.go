@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -518,17 +519,27 @@ func TestArticleRankCombined(t *testing.T) {
 	defer cleanup()
 	qc := &gqldb.QueryConfig{GraphName: graphName}
 
-	t.Run("damping_weight_normalized", func(t *testing.T) {
-		resp, err := noAuthClient.Gql(ctx, `CALL algo.articlerank({dampingFactor: 0.85, weight: 'w_int', normalized: true}) YIELD nodeId, score`, qc)
-		if err != nil {
-			// Try without weight if not supported
-			resp, err = noAuthClient.Gql(ctx, `CALL algo.articlerank({dampingFactor: 0.85, normalized: true}) YIELD nodeId, score`, qc)
-			if err != nil {
-				t.Fatalf("Failed: %v", err)
+	t.Run("canonical_damping_and_unsupported_parameters", func(t *testing.T) {
+		for _, arg := range []string{"dampingFactor:0.85", "weight:'w_int'", "normalized:true"} {
+			_, err := noAuthClient.Gql(ctx, "CALL algo.articlerank({"+arg+"}) YIELD nodeId,score", qc)
+			if err == nil || !strings.Contains(err.Error(), "unknown parameter") {
+				t.Fatalf("expected unknown parameter for %s: %v", arg, err)
 			}
 		}
-		t.Log("damping=0.85, weight=w_int, normalized=true:")
-		arLog(t, resp)
+		resp, err := noAuthClient.Gql(ctx, "CALL algo.articlerank({damping:0.85,maxIterations:50}) YIELD nodeId,score", qc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.RowCount != int64(len(ids)) {
+			t.Fatalf("expected %d rows, got %d", len(ids), resp.RowCount)
+		}
+		for _, row := range resp.Rows {
+			v, _ := row.Get(1)
+			score, ok := v.(float64)
+			if !ok || math.IsNaN(score) || math.IsInf(score, 0) || score < 0 {
+				t.Fatalf("invalid score %v", v)
+			}
+		}
 	})
 
 	t.Run("ids_limit_order", func(t *testing.T) {

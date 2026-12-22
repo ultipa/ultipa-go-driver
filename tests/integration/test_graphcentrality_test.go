@@ -29,8 +29,8 @@ func TestGCAlgoInfo(t *testing.T) {
 		if !ok {
 			continue
 		}
-		if fmt.Sprintf("%v", m["name"]) == "algo.graphcentrality" {
-			t.Logf("\n=== algo.graphcentrality ===")
+		if fmt.Sprintf("%v", m["name"]) == "algo.eccentricity" {
+			t.Logf("\n=== algo.eccentricity ===")
 			t.Logf("  description: %v", m["description"])
 			t.Logf("  parameters: %v", m["parameters"])
 			t.Logf("  returns: %v", m["returns"])
@@ -118,7 +118,7 @@ func TestGCBasic(t *testing.T) {
 	defer cleanup()
 	qc := &gqldb.QueryConfig{GraphName: graphName}
 
-	resp, err := noAuthClient.Gql(ctx, `CALL algo.graphcentrality() YIELD nodeId, eccentricity, centrality, isCenter`, qc)
+	resp, err := noAuthClient.Gql(ctx, `CALL algo.eccentricity() YIELD nodeId, eccentricity, centrality, isCenter`, qc)
 	if err != nil {
 		t.Fatalf("Failed: %v", err)
 	}
@@ -217,7 +217,7 @@ func TestGCDirection(t *testing.T) {
 	results := make(map[string]string)
 	for _, dir := range []string{"both", "in", "out"} {
 		t.Run("direction_"+dir, func(t *testing.T) {
-			q := fmt.Sprintf(`CALL algo.graphcentrality({direction: '%s'}) YIELD nodeId, eccentricity, centrality`, dir)
+			q := fmt.Sprintf(`CALL algo.eccentricity({direction: '%s'}) YIELD nodeId, eccentricity, centrality`, dir)
 			resp, err := noAuthClient.Gql(ctx, q, qc)
 			if err != nil {
 				t.Fatalf("Failed: %v", err)
@@ -238,7 +238,7 @@ func TestGCDirection(t *testing.T) {
 	}
 
 	t.Run("invalid_direction", func(t *testing.T) {
-		_, err := noAuthClient.Gql(ctx, `CALL algo.graphcentrality({direction: 'invalid'}) YIELD nodeId, centrality`, qc)
+		_, err := noAuthClient.Gql(ctx, `CALL algo.eccentricity({direction: 'invalid'}) YIELD nodeId, centrality`, qc)
 		if err != nil {
 			t.Logf("Expected error: %v", err)
 		} else {
@@ -247,7 +247,7 @@ func TestGCDirection(t *testing.T) {
 	})
 
 	t.Run("empty_direction", func(t *testing.T) {
-		_, err := noAuthClient.Gql(ctx, `CALL algo.graphcentrality({direction: ''}) YIELD nodeId, centrality`, qc)
+		_, err := noAuthClient.Gql(ctx, `CALL algo.eccentricity({direction: ''}) YIELD nodeId, centrality`, qc)
 		if err != nil {
 			t.Logf("Empty direction error: %v", err)
 		} else {
@@ -268,7 +268,7 @@ func TestGCIds(t *testing.T) {
 	qc := &gqldb.QueryConfig{GraphName: graphName}
 
 	t.Run("single_node", func(t *testing.T) {
-		q := fmt.Sprintf(`CALL algo.graphcentrality({ids: ['%s']}) YIELD nodeId, eccentricity, centrality, isCenter`, ids[2])
+		q := fmt.Sprintf(`CALL algo.eccentricity({ids: ['%s']}) YIELD nodeId, eccentricity, centrality, isCenter`, ids[2])
 		resp, err := noAuthClient.Gql(ctx, q, qc)
 		if err != nil {
 			t.Fatalf("Failed: %v", err)
@@ -280,7 +280,7 @@ func TestGCIds(t *testing.T) {
 	})
 
 	t.Run("two_nodes", func(t *testing.T) {
-		q := fmt.Sprintf(`CALL algo.graphcentrality({ids: ['%s', '%s']}) YIELD nodeId, eccentricity, centrality`, ids[0], ids[4])
+		q := fmt.Sprintf(`CALL algo.eccentricity({ids: ['%s', '%s']}) YIELD nodeId, eccentricity, centrality`, ids[0], ids[4])
 		resp, err := noAuthClient.Gql(ctx, q, qc)
 		if err != nil {
 			t.Fatalf("Failed: %v", err)
@@ -292,7 +292,7 @@ func TestGCIds(t *testing.T) {
 	})
 
 	t.Run("empty_ids", func(t *testing.T) {
-		resp, err := noAuthClient.Gql(ctx, `CALL algo.graphcentrality({ids: []}) YIELD nodeId, centrality`, qc)
+		resp, err := noAuthClient.Gql(ctx, `CALL algo.eccentricity({ids: []}) YIELD nodeId, centrality`, qc)
 		if err != nil {
 			t.Logf("Empty ids error: %v", err)
 		} else {
@@ -301,7 +301,7 @@ func TestGCIds(t *testing.T) {
 	})
 
 	t.Run("nonexistent_id", func(t *testing.T) {
-		resp, err := noAuthClient.Gql(ctx, `CALL algo.graphcentrality({ids: ['n:999999']}) YIELD nodeId, centrality`, qc)
+		resp, err := noAuthClient.Gql(ctx, `CALL algo.eccentricity({ids: ['n:999999']}) YIELD nodeId, centrality`, qc)
 		if err != nil {
 			t.Logf("Nonexistent ID error: %v", err)
 		} else {
@@ -335,7 +335,7 @@ func TestGCLimit(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			q := fmt.Sprintf(`CALL algo.graphcentrality({limit: %d}) YIELD nodeId, centrality`, tc.limit)
+			q := fmt.Sprintf(`CALL algo.eccentricity({limit: %d}) YIELD nodeId, centrality`, tc.limit)
 			resp, err := noAuthClient.Gql(ctx, q, qc)
 			if err != nil {
 				t.Logf("limit=%d error: %v", tc.limit, err)
@@ -348,7 +348,7 @@ func TestGCLimit(t *testing.T) {
 	}
 
 	t.Run("limit_negative_large", func(t *testing.T) {
-		resp, err := noAuthClient.Gql(ctx, `CALL algo.graphcentrality({limit: -999}) YIELD nodeId, centrality`, qc)
+		resp, err := noAuthClient.Gql(ctx, `CALL algo.eccentricity({limit: -999}) YIELD nodeId, centrality`, qc)
 		if err != nil {
 			if strings.Contains(fmt.Sprintf("%v", err), "EOF") {
 				t.Fatal("SERVER CRASHED with limit=-999")
@@ -372,7 +372,7 @@ func TestGCOrder(t *testing.T) {
 	qc := &gqldb.QueryConfig{GraphName: graphName}
 
 	t.Run("order_desc", func(t *testing.T) {
-		resp, err := noAuthClient.Gql(ctx, `CALL algo.graphcentrality({order: 'desc'}) YIELD nodeId, eccentricity, centrality`, qc)
+		resp, err := noAuthClient.Gql(ctx, `CALL algo.eccentricity({order: 'desc'}) YIELD nodeId, eccentricity, centrality`, qc)
 		if err != nil {
 			t.Fatalf("Failed: %v", err)
 		}
@@ -389,7 +389,7 @@ func TestGCOrder(t *testing.T) {
 	})
 
 	t.Run("order_asc", func(t *testing.T) {
-		resp, err := noAuthClient.Gql(ctx, `CALL algo.graphcentrality({order: 'asc'}) YIELD nodeId, eccentricity, centrality`, qc)
+		resp, err := noAuthClient.Gql(ctx, `CALL algo.eccentricity({order: 'asc'}) YIELD nodeId, eccentricity, centrality`, qc)
 		if err != nil {
 			t.Fatalf("Failed: %v", err)
 		}
@@ -406,7 +406,7 @@ func TestGCOrder(t *testing.T) {
 	})
 
 	t.Run("order_desc_limit_1", func(t *testing.T) {
-		resp, err := noAuthClient.Gql(ctx, `CALL algo.graphcentrality({order: 'desc', limit: 1}) YIELD nodeId, centrality, isCenter`, qc)
+		resp, err := noAuthClient.Gql(ctx, `CALL algo.eccentricity({order: 'desc', limit: 1}) YIELD nodeId, centrality, isCenter`, qc)
 		if err != nil {
 			t.Fatalf("Failed: %v", err)
 		}
@@ -417,7 +417,7 @@ func TestGCOrder(t *testing.T) {
 	})
 
 	t.Run("order_invalid", func(t *testing.T) {
-		_, err := noAuthClient.Gql(ctx, `CALL algo.graphcentrality({order: 'invalid'}) YIELD nodeId, centrality`, qc)
+		_, err := noAuthClient.Gql(ctx, `CALL algo.eccentricity({order: 'invalid'}) YIELD nodeId, centrality`, qc)
 		if err != nil {
 			t.Logf("Invalid order error: %v", err)
 		} else {
@@ -438,7 +438,7 @@ func TestGCRunModes(t *testing.T) {
 	qc := &gqldb.QueryConfig{GraphName: graphName}
 
 	t.Run("stream_mode", func(t *testing.T) {
-		resp, err := noAuthClient.Gql(ctx, `CALL algo.graphcentrality.stream({order: 'desc'}) YIELD nodeId, eccentricity, centrality, isCenter`, qc)
+		resp, err := noAuthClient.Gql(ctx, `CALL algo.eccentricity.stream({order: 'desc'}) YIELD nodeId, eccentricity, centrality, isCenter`, qc)
 		if err != nil {
 			t.Logf("stream error: %v", err)
 			return
@@ -448,7 +448,7 @@ func TestGCRunModes(t *testing.T) {
 	})
 
 	t.Run("stats_mode", func(t *testing.T) {
-		resp, err := noAuthClient.Gql(ctx, `CALL algo.graphcentrality.stats() YIELD nodeCount, radius, diameter, centerCount`, qc)
+		resp, err := noAuthClient.Gql(ctx, `CALL algo.eccentricity.stats() YIELD nodeCount, radius, diameter, centerCount`, qc)
 		if err != nil {
 			t.Logf("stats error: %v", err)
 			return
@@ -467,7 +467,7 @@ func TestGCRunModes(t *testing.T) {
 	})
 
 	t.Run("write_mode", func(t *testing.T) {
-		resp, err := noAuthClient.Gql(ctx, `CALL algo.graphcentrality.write({}, {db: {property: 'gc_score'}}) YIELD task_id`, qc)
+		resp, err := noAuthClient.Gql(ctx, `CALL algo.eccentricity.write({}, {db: {property: 'gc_score'}}) YIELD task_id`, qc)
 		if err != nil {
 			t.Logf("write error: %v", err)
 			return
@@ -497,7 +497,7 @@ func TestGCCombined(t *testing.T) {
 	qc := &gqldb.QueryConfig{GraphName: graphName}
 
 	t.Run("direction_out_limit2_desc", func(t *testing.T) {
-		resp, err := noAuthClient.Gql(ctx, `CALL algo.graphcentrality({direction: 'out', limit: 2, order: 'desc'}) YIELD nodeId, eccentricity, centrality`, qc)
+		resp, err := noAuthClient.Gql(ctx, `CALL algo.eccentricity({direction: 'out', limit: 2, order: 'desc'}) YIELD nodeId, eccentricity, centrality`, qc)
 		if err != nil {
 			t.Fatalf("Failed: %v", err)
 		}
@@ -508,7 +508,7 @@ func TestGCCombined(t *testing.T) {
 	})
 
 	t.Run("ids_order", func(t *testing.T) {
-		q := fmt.Sprintf(`CALL algo.graphcentrality({ids: ['%s', '%s', '%s'], order: 'desc'}) YIELD nodeId, eccentricity, centrality, isCenter`, ids[0], ids[2], ids[4])
+		q := fmt.Sprintf(`CALL algo.eccentricity({ids: ['%s', '%s', '%s'], order: 'desc'}) YIELD nodeId, eccentricity, centrality, isCenter`, ids[0], ids[2], ids[4])
 		resp, err := noAuthClient.Gql(ctx, q, qc)
 		if err != nil {
 			t.Fatalf("Failed: %v", err)
@@ -518,7 +518,7 @@ func TestGCCombined(t *testing.T) {
 	})
 
 	t.Run("all_params", func(t *testing.T) {
-		q := fmt.Sprintf(`CALL algo.graphcentrality({direction: 'both', ids: ['%s', '%s', '%s', '%s'], limit: 2, order: 'desc'}) YIELD nodeId, centrality`, ids[0], ids[1], ids[2], ids[3])
+		q := fmt.Sprintf(`CALL algo.eccentricity({direction: 'both', ids: ['%s', '%s', '%s', '%s'], limit: 2, order: 'desc'}) YIELD nodeId, centrality`, ids[0], ids[1], ids[2], ids[3])
 		resp, err := noAuthClient.Gql(ctx, q, qc)
 		if err != nil {
 			t.Fatalf("Failed: %v", err)
@@ -543,7 +543,7 @@ func TestGCCrashTest(t *testing.T) {
 	qc := &gqldb.QueryConfig{GraphName: graphName}
 
 	t.Run("limit_negative_large", func(t *testing.T) {
-		resp, err := noAuthClient.Gql(ctx, `CALL algo.graphcentrality({limit: -999}) YIELD nodeId, centrality`, qc)
+		resp, err := noAuthClient.Gql(ctx, `CALL algo.eccentricity({limit: -999}) YIELD nodeId, centrality`, qc)
 		if err != nil {
 			if strings.Contains(fmt.Sprintf("%v", err), "EOF") {
 				t.Fatal("SERVER CRASHED")
@@ -602,7 +602,7 @@ func TestGCDisconnected(t *testing.T) {
 
 	qc := &gqldb.QueryConfig{GraphName: graphName}
 
-	resp, err := noAuthClient.Gql(ctx, `CALL algo.graphcentrality() YIELD nodeId, eccentricity, centrality, isCenter`, qc)
+	resp, err := noAuthClient.Gql(ctx, `CALL algo.eccentricity() YIELD nodeId, eccentricity, centrality, isCenter`, qc)
 	if err != nil {
 		t.Fatalf("Failed: %v", err)
 	}
@@ -612,7 +612,7 @@ func TestGCDisconnected(t *testing.T) {
 	// Description says centrality=0 if disconnected — but each component is connected
 	// eccentricity within component: A=1, B=1, C=1, D=1 — all are centers
 
-	stats, err := noAuthClient.Gql(ctx, `CALL algo.graphcentrality.stats() YIELD nodeCount, radius, diameter, centerCount`, qc)
+	stats, err := noAuthClient.Gql(ctx, `CALL algo.eccentricity.stats() YIELD nodeCount, radius, diameter, centerCount`, qc)
 	if err != nil {
 		t.Logf("stats error: %v", err)
 	} else {
@@ -632,7 +632,7 @@ func TestGCWeight(t *testing.T) {
 	defer cleanup()
 	qc := &gqldb.QueryConfig{GraphName: graphName}
 
-	_, err := noAuthClient.Gql(ctx, `CALL algo.graphcentrality({weight: 'some_prop'}) YIELD nodeId, centrality`, qc)
+	_, err := noAuthClient.Gql(ctx, `CALL algo.eccentricity({weight: 'some_prop'}) YIELD nodeId, centrality`, qc)
 	if err != nil {
 		t.Logf("weight not supported: %v", err)
 	} else {
@@ -653,7 +653,7 @@ func TestGCMiniCircle(t *testing.T) {
 	qc := &gqldb.QueryConfig{GraphName: "miniCircle"}
 
 	t.Run("top5", func(t *testing.T) {
-		resp, err := testClient.Gql(ctx, `CALL algo.graphcentrality({order: 'desc', limit: 5}) YIELD nodeId, eccentricity, centrality, isCenter`, qc)
+		resp, err := testClient.Gql(ctx, `CALL algo.eccentricity({order: 'desc', limit: 5}) YIELD nodeId, eccentricity, centrality, isCenter`, qc)
 		if err != nil {
 			t.Fatalf("Failed: %v", err)
 		}
@@ -662,7 +662,7 @@ func TestGCMiniCircle(t *testing.T) {
 	})
 
 	t.Run("stats", func(t *testing.T) {
-		resp, err := testClient.Gql(ctx, `CALL algo.graphcentrality.stats() YIELD nodeCount, radius, diameter, centerCount`, qc)
+		resp, err := testClient.Gql(ctx, `CALL algo.eccentricity.stats() YIELD nodeCount, radius, diameter, centerCount`, qc)
 		if err != nil {
 			t.Fatalf("Failed: %v", err)
 		}

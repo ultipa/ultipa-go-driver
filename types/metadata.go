@@ -1,5 +1,47 @@
 package types
 
+// GraphHealth describes a graph that is not fully healthy (degraded or unavailable).
+type GraphHealth struct {
+	Graph  string
+	Reason string
+}
+
+// HealthCheckResult contains the detailed result of a health check.
+type HealthCheckResult struct {
+	Status            HealthStatus
+	DegradedGraphs    []GraphHealth
+	UnavailableGraphs []GraphHealth
+	Message           string
+}
+
+// ExplainResult is the server's answer to an Explain query, including warnings.
+type ExplainResult struct {
+	Plan          string
+	Warnings      []string
+	TimeCostNs    int64
+	DiskCostNs    int64
+	ComputeCostNs int64
+}
+
+// ProfileResult is the server's answer to a Profile query, including warnings.
+type ProfileResult struct {
+	Profile       string
+	Warnings      []string
+	TimeCostNs    int64
+	DiskCostNs    int64
+	ComputeCostNs int64
+}
+
+// UseGraphResult is the server's answer to a UseGraph RPC, including warnings.
+type UseGraphResult struct {
+	Success       bool
+	Message       string
+	Warnings      []string
+	TimeCostNs    int64
+	DiskCostNs    int64
+	ComputeCostNs int64
+}
+
 // GraphInfo contains information about a graph.
 type GraphInfo struct {
 	Name        string
@@ -13,6 +55,7 @@ type GraphInfo struct {
 	// the server does not report the column (older versions; Go has no null
 	// string).
 	BoundedGraphType string
+	Warnings         []string
 }
 
 // TransactionInfo contains information about a transaction.
@@ -69,4 +112,5 @@ type Statistics struct {
 	EdgeCount       uint64
 	LabelCounts     map[string]uint64
 	EdgeLabelCounts map[string]uint64
+	Warnings        []string
 }

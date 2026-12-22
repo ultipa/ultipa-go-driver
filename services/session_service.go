@@ -31,13 +31,16 @@ type Session struct {
 
 // Login performs login against the gRPC service.
 func (s *SessionService) Login(ctx context.Context, username, password, defaultGraph string) (*Session, error) {
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(ctx)
+	defer cancel()
+
 	pbReq := &pb.LoginRequest{
 		Username:     username,
 		Password:     password,
 		DefaultGraph: defaultGraph,
 	}
 
-	resp, err := s.ctx.SessionClient.Login(ctx, pbReq)
+	resp, err := s.ctx.SessionClient.Login(rpcCtx, pbReq)
 	if err != nil {
 		return nil, err
 	}
@@ -64,17 +67,19 @@ func (s *SessionService) Login(ctx context.Context, username, password, defaultG
 
 // Logout performs logout against the gRPC service.
 func (s *SessionService) Logout(ctx context.Context) error {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
 	req := &pb.LogoutRequest{}
-	_, err := s.ctx.SessionClient.Logout(ctx, req)
+	_, err := s.ctx.SessionClient.Logout(rpcCtx, req)
 	return err
 }
 
 // Ping performs ping against the gRPC service.
 func (s *SessionService) Ping(ctx context.Context) (int64, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
 	req := &pb.PingRequest{}
-	resp, err := s.ctx.SessionClient.Ping(ctx, req)
+	resp, err := s.ctx.SessionClient.Ping(rpcCtx, req)
 	if err != nil {
 		return 0, err
 	}

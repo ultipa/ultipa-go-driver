@@ -70,11 +70,11 @@ func TestOpen9_2_DirectionSystemic(t *testing.T) {
 	qc := &gqldb.QueryConfig{GraphName: graphName}
 
 	algos := []struct {
-		name string
+		name  string
 		query string
 	}{
 		{"eigenvector", `CALL algo.eigenvector({direction: '%s'}) YIELD nodeId, score`},
-		{"graphcentrality", `CALL algo.graphcentrality({direction: '%s'}) YIELD nodeId, centrality`},
+		{"graphcentrality", `CALL algo.eccentricity({direction: '%s'}) YIELD nodeId, centrality`},
 		{"harmonic", `CALL algo.harmonic({direction: '%s'}) YIELD nodeId, score`},
 		{"closeness", `CALL algo.closeness({direction: '%s'}) YIELD nodeId, score`},
 		{"katz", `CALL algo.katz({direction: '%s'}) YIELD nodeId, score`},
@@ -148,7 +148,7 @@ func TestOpen9_5_GraphcentralityIds(t *testing.T) {
 	defer cleanup()
 	qc := &gqldb.QueryConfig{GraphName: graphName}
 
-	q := fmt.Sprintf(`CALL algo.graphcentrality({ids: ['%s']}) YIELD nodeId, centrality`, ids[0])
+	q := fmt.Sprintf(`CALL algo.eccentricity({ids: ['%s']}) YIELD nodeId, centrality`, ids[0])
 	resp, err := noAuthClient.Gql(ctx, q, qc)
 	if err != nil {
 		t.Fatalf("Failed: %v", err)
@@ -204,7 +204,7 @@ func TestOpen9_6_GraphcentralityDisconnected(t *testing.T) {
 	qc := &gqldb.QueryConfig{GraphName: graphName}
 
 	// Check stats
-	stats, err := noAuthClient.Gql(ctx, `CALL algo.graphcentrality.stats() YIELD nodeCount, radius, diameter, centerCount`, qc)
+	stats, err := noAuthClient.Gql(ctx, `CALL algo.eccentricity.stats() YIELD nodeCount, radius, diameter, centerCount`, qc)
 	if err != nil {
 		t.Fatalf("stats failed: %v", err)
 	}
@@ -233,7 +233,7 @@ func TestOpen9_6_GraphcentralityDisconnected(t *testing.T) {
 	}
 
 	// Check individual node eccentricities
-	resp, err := noAuthClient.Gql(ctx, `CALL algo.graphcentrality() YIELD nodeId, eccentricity, centrality, isCenter`, qc)
+	resp, err := noAuthClient.Gql(ctx, `CALL algo.eccentricity() YIELD nodeId, eccentricity, centrality, isCenter`, qc)
 	if err != nil {
 		t.Fatalf("Failed: %v", err)
 	}

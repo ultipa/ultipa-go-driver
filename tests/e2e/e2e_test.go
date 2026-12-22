@@ -70,7 +70,7 @@ func TestCompleteCRUDLifecycle(t *testing.T) {
 
 	// 1. Create graph
 	t.Log("Creating graph...")
-	_, err = client.GQL(ctx, fmt.Sprintf("CREATE GRAPH %s", graphName), nil)
+	_, err = client.Gql(ctx, fmt.Sprintf("CREATE GRAPH %s", graphName), nil)
 	if err != nil {
 		t.Fatalf("Failed to create graph: %v", err)
 	}
@@ -79,37 +79,47 @@ func TestCompleteCRUDLifecycle(t *testing.T) {
 	defer func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cleanupCancel()
-		_, _ = client.GQL(cleanupCtx, fmt.Sprintf("DROP GRAPH %s", graphName), nil)
+		_, _ = client.Gql(cleanupCtx, fmt.Sprintf("DROP GRAPH %s", graphName), nil)
 	}()
 
 	// 2. Create schema (node type)
 	t.Log("Creating schema...")
-	_, err = client.GQL(ctx, fmt.Sprintf("USE GRAPH %s CREATE NODE TYPE Person (name STRING, age INT64)", graphName), nil)
+	// An OPEN graph is schemaless, so the server refuses a node type on it:
+	// the statement is here for the CLOSED-graph form and the refusal is logged,
+	// not failed.
+	_, err = client.Gql(ctx, fmt.Sprintf("USE GRAPH %s CREATE NODE TYPE Person ({name STRING, age INT64})", graphName), nil)
 	if err != nil {
 		t.Logf("Schema creation warning: %v", err)
 	}
 
 	// 3. Insert nodes
 	t.Log("Inserting nodes...")
-	nodes := []gqldb.NodeData{
-		gqldb.NewNodeData("Person").WithProperty("name", "Alice").WithProperty("age", int64(30)),
-		gqldb.NewNodeData("Person").WithProperty("name", "Bob").WithProperty("age", int64(25)),
-		gqldb.NewNodeData("Person").WithProperty("name", "Charlie").WithProperty("age", int64(35)),
+	nodes := []*gqldb.NodeData{
+		{Labels: []string{"Person"}, Properties: map[string]interface{}{"name": "Alice", "age": int64(30)}},
+		{Labels: []string{"Person"}, Properties: map[string]interface{}{"name": "Bob", "age": int64(25)}},
+		{Labels: []string{"Person"}, Properties: map[string]interface{}{"name": "Charlie", "age": int64(35)}},
 	}
-	_, err = client.InsertNodesBatchAuto(ctx, graphName, "Person", nodes)
+	insertSession, err := client.StartBulkImport(ctx, graphName, nil)
+	if err != nil {
+		t.Fatalf("Failed to start bulk import: %v", err)
+	}
+	_, err = client.InsertNodesBatchAuto(ctx, graphName, nodes, &gqldb.InsertNodesConfig{BulkImportSessionID: insertSession.SessionID})
 	if err != nil {
 		t.Fatalf("Failed to insert nodes: %v", err)
+	}
+	if _, err := client.EndBulkImport(ctx, insertSession.SessionID); err != nil {
+		t.Fatalf("Failed to end the insert session: %v", err)
 	}
 
 	// 4. Query nodes
 	t.Log("Querying nodes...")
-	response, err := client.GQL(ctx, fmt.Sprintf("USE GRAPH %s MATCH (p:Person) RETURN p.name, p.age ORDER BY p.name", graphName), nil)
+	response, err := client.Gql(ctx, fmt.Sprintf("USE GRAPH %s MATCH (p:Person) RETURN p.name, p.age ORDER BY p.name", graphName), nil)
 	if err != nil {
 		t.Fatalf("Failed to query nodes: %v", err)
 	}
 
 	count := 0
-	for range response.Rows() {
+	for range response.Rows {
 		count++
 	}
 	if count != 3 {
@@ -118,13 +128,13 @@ func TestCompleteCRUDLifecycle(t *testing.T) {
 
 	// 5. Create edge type and insert edges
 	t.Log("Inserting edges...")
-	_, err = client.GQL(ctx, fmt.Sprintf("USE GRAPH %s CREATE EDGE TYPE KNOWS", graphName), nil)
+	_, err = client.Gql(ctx, fmt.Sprintf("USE GRAPH %s CREATE EDGE TYPE KNOWS", graphName), nil)
 	if err != nil {
 		t.Logf("Edge type creation warning: %v", err)
 	}
 
 	// Insert edge via query
-	_, err = client.GQL(ctx, fmt.Sprintf(`
+	_, err = client.Gql(ctx, fmt.Sprintf(`
 		USE GRAPH %s
 		MATCH (a:Person {name: 'Alice'}), (b:Person {name: 'Bob'})
 		CREATE (a)-[:KNOWS]->(b)
@@ -135,7 +145,7 @@ func TestCompleteCRUDLifecycle(t *testing.T) {
 
 	// 6. Query paths
 	t.Log("Querying paths...")
-	pathResponse, err := client.GQL(ctx, fmt.Sprintf("USE GRAPH %s MATCH p=(a:Person)-[:KNOWS]->(b:Person) RETURN p LIMIT 10", graphName), nil)
+	pathResponse, err := client.Gql(ctx, fmt.Sprintf("USE GRAPH %s MATCH p=(a:Person)-[:KNOWS]->(b:Person) RETURN p LIMIT 10", graphName), nil)
 	if err != nil {
 		t.Logf("Path query: %v", err)
 	} else {
@@ -154,13 +164,13 @@ func TestCompleteCRUDLifecycle(t *testing.T) {
 
 	// 7. Delete nodes
 	t.Log("Deleting nodes...")
-	_, err = client.GQL(ctx, fmt.Sprintf("USE GRAPH %s MATCH (p:Person {name: 'Charlie'}) DELETE p", graphName), nil)
+	_, err = client.Gql(ctx, fmt.Sprintf("USE GRAPH %s MATCH (p:Person {name: 'Charlie'}) DELETE p", graphName), nil)
 	if err != nil {
 		t.Logf("Delete warning: %v", err)
 	}
 
 	// 8. Verify deletion
-	verifyResponse, err := client.GQL(ctx, fmt.Sprintf("USE GRAPH %s MATCH (p:Person) RETURN count(p) AS cnt", graphName), nil)
+	verifyResponse, err := client.Gql(ctx, fmt.Sprintf("USE GRAPH %s MATCH (p:Person) RETURN count(p) AS cnt", graphName), nil)
 	if err != nil {
 		t.Logf("Verify query warning: %v", err)
 	} else if !verifyResponse.IsEmpty() {
@@ -198,33 +208,33 @@ func TestTransactionIsolation(t *testing.T) {
 	graphName := uniqueGraphName("e2e_txiso")
 
 	// Create test graph
-	_, err = client1.GQL(ctx, fmt.Sprintf("CREATE GRAPH %s", graphName), nil)
+	_, err = client1.Gql(ctx, fmt.Sprintf("CREATE GRAPH %s", graphName), nil)
 	if err != nil {
 		t.Fatalf("Failed to create graph: %v", err)
 	}
 	defer func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cleanupCancel()
-		_, _ = client1.GQL(cleanupCtx, fmt.Sprintf("DROP GRAPH %s", graphName), nil)
+		_, _ = client1.Gql(cleanupCtx, fmt.Sprintf("DROP GRAPH %s", graphName), nil)
 	}()
 
 	// Begin transaction on client 1
 	t.Log("Beginning transaction on client 1...")
-	tx1, err := client1.BeginTransaction(ctx, false)
+	tx1, err := client1.BeginTransaction(ctx, graphName, false, 60)
 	if err != nil {
 		t.Fatalf("Failed to begin transaction: %v", err)
 	}
 
 	// Insert data in transaction 1
 	t.Log("Inserting data in transaction 1...")
-	_, err = tx1.GQL(ctx, fmt.Sprintf("USE GRAPH %s CREATE (:IsolationTest {value: 'tx1'})", graphName), nil)
+	_, err = client1.Gql(ctx, "CREATE (:IsolationTest {value: 'tx1'})", &gqldb.QueryConfig{GraphName: graphName, TransactionID: tx1.ID})
 	if err != nil {
 		t.Logf("Insert in transaction: %v", err)
 	}
 
 	// Client 2 should not see uncommitted data (depending on isolation level)
 	t.Log("Client 2 checking for uncommitted data...")
-	response2, err := client2.GQL(ctx, fmt.Sprintf("USE GRAPH %s MATCH (n:IsolationTest) RETURN n", graphName), nil)
+	response2, err := client2.Gql(ctx, fmt.Sprintf("USE GRAPH %s MATCH (n:IsolationTest) RETURN n", graphName), nil)
 	if err != nil {
 		t.Logf("Client 2 query: %v", err)
 	} else {
@@ -244,14 +254,13 @@ func TestTransactionIsolation(t *testing.T) {
 
 	// Commit transaction 1
 	t.Log("Committing transaction 1...")
-	err = tx1.Commit(ctx)
-	if err != nil {
+	if _, err := client1.Commit(ctx, tx1.ID); err != nil {
 		t.Logf("Commit: %v", err)
 	}
 
 	// Now client 2 should see the data
 	t.Log("Client 2 checking after commit...")
-	response2After, err := client2.GQL(ctx, fmt.Sprintf("USE GRAPH %s MATCH (n:IsolationTest) RETURN n", graphName), nil)
+	response2After, err := client2.Gql(ctx, fmt.Sprintf("USE GRAPH %s MATCH (n:IsolationTest) RETURN n", graphName), nil)
 	if err != nil {
 		t.Logf("Client 2 query after commit: %v", err)
 	} else {
@@ -289,14 +298,14 @@ func TestBulkImportWorkflow(t *testing.T) {
 	graphName := uniqueGraphName("e2e_bulk")
 
 	// Create graph
-	_, err = client.GQL(ctx, fmt.Sprintf("CREATE GRAPH %s", graphName), nil)
+	_, err = client.Gql(ctx, fmt.Sprintf("CREATE GRAPH %s", graphName), nil)
 	if err != nil {
 		t.Fatalf("Failed to create graph: %v", err)
 	}
 	defer func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cleanupCancel()
-		_, _ = client.GQL(cleanupCtx, fmt.Sprintf("DROP GRAPH %s", graphName), nil)
+		_, _ = client.Gql(cleanupCtx, fmt.Sprintf("DROP GRAPH %s", graphName), nil)
 	}()
 
 	// Start bulk import session
@@ -314,14 +323,18 @@ func TestBulkImportWorkflow(t *testing.T) {
 
 	t.Logf("Inserting %d nodes in batches of %d...", totalNodes, batchSize)
 	for i := 0; i < totalNodes; i += batchSize {
-		nodes := make([]gqldb.NodeData, batchSize)
+		nodes := make([]*gqldb.NodeData, batchSize)
 		for j := 0; j < batchSize; j++ {
-			nodes[j] = gqldb.NewNodeData("BulkNode").
-				WithProperty("id", int64(i+j)).
-				WithProperty("batch", int64(i/batchSize))
+			nodes[j] = &gqldb.NodeData{
+				Labels: []string{"BulkNode"},
+				Properties: map[string]interface{}{
+					"id":    int64(i + j),
+					"batch": int64(i / batchSize),
+				},
+			}
 		}
 
-		_, err = client.InsertNodesWithSession(ctx, graphName, "BulkNode", nodes, session.SessionID)
+		_, err = client.InsertNodesBatchAuto(ctx, graphName, nodes, &gqldb.InsertNodesConfig{BulkImportSessionID: session.SessionID})
 		if err != nil {
 			t.Logf("Batch insert error: %v", err)
 		}
@@ -330,14 +343,13 @@ func TestBulkImportWorkflow(t *testing.T) {
 
 	// End import session
 	t.Log("Ending bulk import session...")
-	err = client.EndBulkImport(ctx, session.SessionID)
-	if err != nil {
+	if _, err := client.EndBulkImport(ctx, session.SessionID); err != nil {
 		t.Logf("End bulk import error: %v", err)
 	}
 
 	// Verify data
 	t.Log("Verifying imported data...")
-	response, err := client.GQL(ctx, fmt.Sprintf("USE GRAPH %s MATCH (n:BulkNode) RETURN count(n) AS cnt", graphName), nil)
+	response, err := client.Gql(ctx, fmt.Sprintf("USE GRAPH %s MATCH (n:BulkNode) RETURN count(n) AS cnt", graphName), nil)
 	if err != nil {
 		t.Logf("Verification query error: %v", err)
 	} else if !response.IsEmpty() {
@@ -377,7 +389,7 @@ func TestConcurrentOperations(t *testing.T) {
 			_, _ = client.Login(ctx, username, password)
 
 			for j := 0; j < queriesPerClient; j++ {
-				_, err := client.GQL(ctx, fmt.Sprintf("RETURN %d AS client, %d AS query", clientID, j), nil)
+				_, err := client.Gql(ctx, fmt.Sprintf("RETURN %d AS client, %d AS query", clientID, j), nil)
 				if err != nil {
 					errors <- fmt.Errorf("client %d query %d failed: %v", clientID, j, err)
 				}
@@ -418,7 +430,7 @@ func TestReconnection(t *testing.T) {
 	_, _ = client.Login(ctx, username, password)
 
 	// Execute query
-	_, err = client.GQL(ctx, "RETURN 1", nil)
+	_, err = client.Gql(ctx, "RETURN 1", nil)
 	if err != nil {
 		t.Fatalf("Initial query failed: %v", err)
 	}
@@ -436,7 +448,7 @@ func TestReconnection(t *testing.T) {
 	_, _ = client.Login(ctx, username, password)
 
 	// Execute query again
-	_, err = client.GQL(ctx, "RETURN 2", nil)
+	_, err = client.Gql(ctx, "RETURN 2", nil)
 	if err != nil {
 		t.Fatalf("Query after reconnection failed: %v", err)
 	}

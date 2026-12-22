@@ -4,6 +4,8 @@ package integration
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -11,18 +13,71 @@ import (
 	"github.com/ultipa/ultipa-go-driver/v6/types"
 )
 
+const (
+	embeddedSmokeOntologyTTL = `@prefix ax:   <http://aichax.com/ontology/> .
+@prefix owl:  <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd:  <http://www.w3.org/2001/XMLSchema#> .
+
+<http://aichax.com/ontology/> a owl:Ontology .
+
+ax:Agent        a owl:Class .
+ax:Person       a owl:Class ; rdfs:subClassOf ax:Agent .
+ax:Organization a owl:Class ; rdfs:subClassOf ax:Agent .
+
+ax:worksFor a owl:ObjectProperty ;
+    rdfs:domain ax:Person ;
+    rdfs:range ax:Organization .
+
+ax:name a owl:DatatypeProperty ;
+    rdfs:domain ax:Agent ;
+    rdfs:range xsd:string .
+`
+
+	embeddedSmokeDataTTL = `@prefix ax:  <http://aichax.com/ontology/> .
+@prefix res: <http://aichax.com/resource/> .
+
+res:alice a ax:Person ;
+    ax:name "Alice" ;
+    ax:worksFor res:acme .
+
+res:bob a ax:Person ;
+    ax:name "Bob" ;
+    ax:worksFor res:acme .
+
+res:acme a ax:Organization ;
+    ax:name "Acme Corp" .
+`
+)
+
 // End-to-end test of the high-level Loader API (services/loader_service.go +
-// loader.go) against live 60063 (6.2.97). Run:
-//   go test -tags integration -run TestLoaderAPI_EndToEnd -v ./tests/integration/
+// client_loader.go). Uses self-contained embedded Turtle fixtures written to
+// t.TempDir() by default, or optional GQLDB_TEST_ONTOLOGY_TTL /
+// GQLDB_TEST_DATA_TTL file paths when set. Run:
+//
+//	go test -tags integration -run TestLoaderAPI_EndToEnd -v ./tests/integration/
 func TestLoaderAPI_EndToEnd(t *testing.T) {
 	if testClient == nil {
 		t.Skip("Auth client not available")
 	}
-	const (
-		graph       = "loader_api_smoke"
-		ontologyTTL = "/Users/ultipa/Downloads/demo/aichax-ontology.ttl"
-		dataTTL     = "/Users/ultipa/Downloads/demo/aichax-demo.ttl"
-	)
+	const graph = "loader_api_smoke"
+
+	tmpDir := t.TempDir()
+	ontologyTTL := os.Getenv("GQLDB_TEST_ONTOLOGY_TTL")
+	if ontologyTTL == "" {
+		ontologyTTL = filepath.Join(tmpDir, "smoke-ontology.ttl")
+		if err := os.WriteFile(ontologyTTL, []byte(embeddedSmokeOntologyTTL), 0o644); err != nil {
+			t.Fatalf("write embedded ontology ttl: %v", err)
+		}
+	}
+	dataTTL := os.Getenv("GQLDB_TEST_DATA_TTL")
+	if dataTTL == "" {
+		dataTTL = filepath.Join(tmpDir, "smoke-data.ttl")
+		if err := os.WriteFile(dataTTL, []byte(embeddedSmokeDataTTL), 0o644); err != nil {
+			t.Fatalf("write embedded data ttl: %v", err)
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	c := testClient

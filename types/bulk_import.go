@@ -16,6 +16,15 @@ type BulkCreateEdgesOptions struct {
 type BulkImportOptions struct {
 	EstimatedNodes int64 // Hint for pre-allocating node ID cache
 	EstimatedEdges int64 // Hint for edge batch sizing
+	// MemtableSize is the bytes an in-memory table holds before it is flushed
+	// (0: 256 MB; at most 4 GiB). MaxMemtables is how many may wait for their
+	// flush before writes stop (0: 4; at most 64). Larger values let a load
+	// keep writing while a slow flush finishes, at the cost of memory: up to
+	// (MaxMemtables + 1) x MemtableSize per store, and a graph has four
+	// stores. They hold while the session runs, and the stores' own sizes come
+	// back when it ends (a second session on the same graph is refused). Negative values or values over the limits are refused.
+	MemtableSize int64
+	MaxMemtables int32
 }
 
 // BulkImportSession represents a bulk import session.
@@ -23,6 +32,7 @@ type BulkImportSession struct {
 	SessionID string
 	Success   bool
 	Message   string
+	Warnings  []string
 }
 
 // CheckpointResult represents the result of a checkpoint operation.
@@ -94,7 +104,8 @@ type EndBulkImportResult struct {
 	// answered that the End was still running, or a deadline passed).
 	Attempts int
 	// Waited is how long the driver waited for the End, all attempts together.
-	Waited time.Duration
+	Waited   time.Duration
+	Warnings []string
 }
 
 // AbortBulkImportResult represents the result of aborting a bulk import
@@ -113,6 +124,7 @@ type AbortBulkImportResult struct {
 	EdgesRemoved int64
 	Attempts     int
 	Waited       time.Duration
+	Warnings     []string
 }
 
 // BulkImportStatus represents the status of a bulk import session.

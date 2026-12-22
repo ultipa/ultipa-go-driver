@@ -215,14 +215,14 @@ func TestTransactionTimeout(t *testing.T) {
 	}
 
 	// Begin a transaction
-	tx, err := client.BeginTransaction(ctx, false)
+	tx, err := client.BeginTransaction(ctx, graph, false, 30)
 	if err != nil {
 		t.Fatalf("Failed to begin transaction: %v", err)
 	}
 
 	// Ensure cleanup
 	defer func() {
-		_ = tx.Rollback(ctx)
+		_, _ = client.Rollback(ctx, tx.ID)
 	}()
 
 	// Verify transaction was created
@@ -262,13 +262,13 @@ func TestRollbackAfterError(t *testing.T) {
 	}
 
 	// Begin transaction
-	tx, err := client.BeginTransaction(ctx, false)
+	tx, err := client.BeginTransaction(ctx, graph, false, 30)
 	if err != nil {
 		t.Fatalf("Failed to begin transaction: %v", err)
 	}
 
 	// Execute an invalid query to trigger error
-	_, queryErr := tx.GQL(ctx, "INVALID SYNTAX QUERY!!!")
+	_, queryErr := client.Gql(ctx, "INVALID SYNTAX QUERY!!!", &gqldb.QueryConfig{GraphName: graph, TransactionID: tx.ID})
 	if queryErr == nil {
 		// Query might succeed if it's valid GQL
 		t.Log("Query succeeded (may be valid syntax)")
@@ -277,7 +277,7 @@ func TestRollbackAfterError(t *testing.T) {
 	}
 
 	// Rollback should still work
-	rollbackErr := tx.Rollback(ctx)
+	_, rollbackErr := client.Rollback(ctx, tx.ID)
 	if rollbackErr != nil {
 		t.Logf("Rollback error (may be expected if already rolled back): %v", rollbackErr)
 	} else {
@@ -308,16 +308,16 @@ func TestCommitOnClosedTransaction(t *testing.T) {
 	_, _ = client.Login(ctx, username, password)
 
 	// Begin transaction
-	tx, err := client.BeginTransaction(ctx, false)
+	tx, err := client.BeginTransaction(ctx, graph, false, 30)
 	if err != nil {
 		t.Fatalf("Failed to begin transaction: %v", err)
 	}
 
 	// Rollback first
-	_ = tx.Rollback(ctx)
+	_, _ = client.Rollback(ctx, tx.ID)
 
 	// Try to commit after rollback - should fail
-	commitErr := tx.Commit(ctx)
+	_, commitErr := client.Commit(ctx, tx.ID)
 	if commitErr == nil {
 		t.Log("Commit succeeded (transaction may not be enforcing state)")
 	} else {
@@ -351,7 +351,7 @@ func TestBulkImportPartialFailure(t *testing.T) {
 
 	// Create a test graph
 	graphName := "fault_test_" + time.Now().Format("20060102150405")
-	_, err = client.GQL(ctx, "CREATE GRAPH "+graphName, nil)
+	_, err = client.Gql(ctx, "CREATE GRAPH "+graphName, nil)
 	if err != nil {
 		t.Logf("Could not create test graph: %v", err)
 		return
@@ -361,7 +361,7 @@ func TestBulkImportPartialFailure(t *testing.T) {
 	defer func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cleanupCancel()
-		_, _ = client.GQL(cleanupCtx, "DROP GRAPH "+graphName, nil)
+		_, _ = client.Gql(cleanupCtx, "DROP GRAPH "+graphName, nil)
 	}()
 
 	// Start bulk import session
@@ -372,7 +372,7 @@ func TestBulkImportPartialFailure(t *testing.T) {
 	}
 
 	// Abort the session (simulating failure)
-	abortErr := client.AbortBulkImport(ctx, session.SessionID)
+	_, abortErr := client.AbortBulkImport(ctx, session.SessionID)
 	if abortErr != nil {
 		t.Logf("Abort failed: %v", abortErr)
 	} else {
@@ -404,7 +404,7 @@ func TestBulkImportAbort(t *testing.T) {
 
 	// Create a test graph
 	graphName := "abort_test_" + time.Now().Format("20060102150405")
-	_, err = client.GQL(ctx, "CREATE GRAPH "+graphName, nil)
+	_, err = client.Gql(ctx, "CREATE GRAPH "+graphName, nil)
 	if err != nil {
 		t.Logf("Could not create test graph: %v", err)
 		return
@@ -414,7 +414,7 @@ func TestBulkImportAbort(t *testing.T) {
 	defer func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cleanupCancel()
-		_, _ = client.GQL(cleanupCtx, "DROP GRAPH "+graphName, nil)
+		_, _ = client.Gql(cleanupCtx, "DROP GRAPH "+graphName, nil)
 	}()
 
 	// Start bulk import
@@ -425,17 +425,17 @@ func TestBulkImportAbort(t *testing.T) {
 	}
 
 	// Insert some data
-	nodes := []gqldb.NodeData{
-		gqldb.NewNodeData("TestNode").WithProperty("id", 1),
-		gqldb.NewNodeData("TestNode").WithProperty("id", 2),
+	nodes := []*gqldb.NodeData{
+		{Labels: []string{"TestNode"}, Properties: map[string]interface{}{"id": int64(1)}},
+		{Labels: []string{"TestNode"}, Properties: map[string]interface{}{"id": int64(2)}},
 	}
-	_, insertErr := client.InsertNodesWithSession(ctx, graphName, "TestNode", nodes, session.SessionID)
+	_, insertErr := client.InsertNodesBatchAuto(ctx, graphName, nodes, &gqldb.InsertNodesConfig{BulkImportSessionID: session.SessionID})
 	if insertErr != nil {
 		t.Logf("Insert failed: %v", insertErr)
 	}
 
 	// Abort mid-way
-	abortErr := client.AbortBulkImport(ctx, session.SessionID)
+	_, abortErr := client.AbortBulkImport(ctx, session.SessionID)
 	if abortErr != nil {
 		t.Logf("Abort error: %v", abortErr)
 	} else {
@@ -468,7 +468,7 @@ func TestInvalidQuerySyntax(t *testing.T) {
 	_, _ = client.Login(ctx, username, password)
 
 	// Execute invalid query
-	_, err = client.GQL(ctx, "THIS IS NOT VALID GQL SYNTAX !!!", nil)
+	_, err = client.Gql(ctx, "THIS IS NOT VALID GQL SYNTAX !!!", nil)
 	if err == nil {
 		t.Error("Expected syntax error, got nil")
 	} else {
@@ -499,7 +499,7 @@ func TestQueryNonExistentGraph(t *testing.T) {
 	_, _ = client.Login(ctx, username, password)
 
 	// Execute query
-	_, err = client.GQL(ctx, "MATCH (n) RETURN n LIMIT 1", nil)
+	_, err = client.Gql(ctx, "MATCH (n) RETURN n LIMIT 1", nil)
 	if err == nil {
 		t.Log("Query succeeded (graph may exist or default is used)")
 	} else {

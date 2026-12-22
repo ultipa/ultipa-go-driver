@@ -5,6 +5,7 @@ import (
 	"runtime/debug"
 	"strings"
 
+	"github.com/ultipa/ultipa-go-driver/v6/services"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 )
@@ -61,10 +62,18 @@ func clientHeaderDialOptions() []grpc.DialOption {
 	return []grpc.DialOption{
 		grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply interface{},
 			cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+			// A call prepared by the service layer carries the header in its
+			// session metadata already (ServiceContext.ExtraMetadata).
+			if services.HasExtraMetadata(ctx) {
+				return invoker(ctx, method, req, reply, cc, opts...)
+			}
 			return invoker(withClientHeader(ctx), method, req, reply, cc, opts...)
 		}),
 		grpc.WithChainStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn,
 			method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+			if services.HasExtraMetadata(ctx) {
+				return streamer(ctx, desc, cc, method, opts...)
+			}
 			return streamer(withClientHeader(ctx), desc, cc, method, opts...)
 		}),
 	}

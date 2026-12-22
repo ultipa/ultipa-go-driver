@@ -143,7 +143,7 @@ func TestDegreeNormalized(t *testing.T) {
 	})
 
 	t.Run("normalized_true_score_base_max", func(t *testing.T) {
-		resp, err := noAuthClient.Gql(ctx, `CALL algo.degree({normalized: true, score_base: 'max'}) YIELD nodeId, degree, score`, qc)
+		resp, err := noAuthClient.Gql(ctx, `CALL algo.degree({normalized: true, scoreBase: 'max'}) YIELD nodeId, degree, score`, qc)
 		if err != nil {
 			t.Fatalf("Failed: %v", err)
 		}
@@ -163,7 +163,7 @@ func TestDegreeNormalized(t *testing.T) {
 	})
 
 	t.Run("normalized_true_score_base_count", func(t *testing.T) {
-		resp, err := noAuthClient.Gql(ctx, `CALL algo.degree({normalized: true, score_base: 'count'}) YIELD nodeId, degree, score`, qc)
+		resp, err := noAuthClient.Gql(ctx, `CALL algo.degree({normalized: true, scoreBase: 'count'}) YIELD nodeId, degree, score`, qc)
 		if err != nil {
 			t.Fatalf("Failed: %v", err)
 		}
@@ -183,9 +183,9 @@ func TestDegreeNormalized(t *testing.T) {
 	})
 
 	t.Run("invalid_score_base", func(t *testing.T) {
-		_, err := noAuthClient.Gql(ctx, `CALL algo.degree({normalized: true, score_base: 'invalid'}) YIELD nodeId, score`, qc)
+		_, err := noAuthClient.Gql(ctx, `CALL algo.degree({normalized: true, scoreBase: 'invalid'}) YIELD nodeId, score`, qc)
 		if err != nil {
-			t.Logf("Expected error for invalid score_base: %v", err)
+			t.Logf("Expected error for invalid scoreBase: %v", err)
 		} else {
 			t.Error("Expected error for invalid score_base, but got success")
 		}

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	pb "github.com/ultipa/ultipa-go-driver/v6/proto"
@@ -86,6 +87,16 @@ type Client struct {
 	// and never sends anything under it on another client's behalf.
 	csidConfigured bool
 
+	// Immutable snapshot of gRPC service clients and service wrappers pinned
+	// to the active hostConn. Published atomically by initClients so concurrent
+	// RPC goroutines never race with Connect, Login, autoReconnect, or HA
+	// leader failover.
+	svcSet atomic.Pointer[serviceSet]
+}
+
+// serviceSet holds the gRPC stubs and service wrappers for one hostConn.
+// Once stored in Client.svcSet, its fields are never mutated.
+type serviceSet struct {
 	// gRPC service clients
 	sessionClient     pb.SessionServiceClient
 	queryClient       pb.QueryServiceClient
@@ -107,6 +118,11 @@ type Client struct {
 	adminSvc       *services.AdminService
 	bulkImportSvc  *services.BulkImportService
 	loaderSvc      *services.LoaderService
+}
+
+// svcs returns the current atomic snapshot of gRPC clients and services.
+func (c *Client) svcs() *serviceSet {
+	return c.svcSet.Load()
 }
 
 // NewClient creates a new GQLDB client.
@@ -132,6 +148,9 @@ func NewClient(config *Config) (*Client, error) {
 		txManager:       NewTransactionManager(),
 		clientSessionID: csid,
 		csidConfigured:  config.SessionID != "",
+	}
+	if config.DefaultGraph != "" {
+		client.sessions.SetDefaultGraph(config.DefaultGraph)
 	}
 
 	// Initialize gRPC clients and services
@@ -166,49 +185,57 @@ func (c *Client) getConn() (grpc.ClientConnInterface, error) {
 	return &hostConn{pool: c.pool, host: conn.host}, nil
 }
 
-// initClients initializes the gRPC service clients.
-func (c *Client) initClients(conn grpc.ClientConnInterface) {
-	c.sessionClient = pb.NewSessionServiceClient(conn)
-	c.queryClient = pb.NewQueryServiceClient(conn)
-	c.dataClient = pb.NewDataServiceClient(conn)
-	c.graphClient = pb.NewGraphServiceClient(conn)
-	c.transactionClient = pb.NewTransactionServiceClient(conn)
-	c.healthClient = pb.NewHealthClient(conn)
-	c.adminClient = pb.NewAdminServiceClient(conn)
-	c.bulkImportClient = pb.NewBulkImportServiceClient(conn)
-	c.loaderClient = pb.NewLoaderServiceClient(conn)
+// initClients builds and atomically publishes a fresh immutable snapshot of
+// gRPC service clients and service wrappers bound to conn.
+func (c *Client) initClients(conn grpc.ClientConnInterface) *serviceSet {
+	ss := &serviceSet{
+		sessionClient:     pb.NewSessionServiceClient(conn),
+		queryClient:       pb.NewQueryServiceClient(conn),
+		dataClient:        pb.NewDataServiceClient(conn),
+		graphClient:       pb.NewGraphServiceClient(conn),
+		transactionClient: pb.NewTransactionServiceClient(conn),
+		healthClient:      pb.NewHealthClient(conn),
+		adminClient:       pb.NewAdminServiceClient(conn),
+		bulkImportClient:  pb.NewBulkImportServiceClient(conn),
+		loaderClient:      pb.NewLoaderServiceClient(conn),
+	}
 
 	// Initialize service context
 	ctx := &services.ServiceContext{
-		SessionClient:      c.sessionClient,
-		QueryClient:        c.queryClient,
-		DataClient:         c.dataClient,
-		GraphClient:        c.graphClient,
-		TransactionClient:  c.transactionClient,
-		HealthClient:       c.healthClient,
-		AdminClient:        c.adminClient,
-		BulkImportClient:   c.bulkImportClient,
-		LoaderClient:       c.loaderClient,
+		SessionClient:      ss.sessionClient,
+		QueryClient:        ss.queryClient,
+		DataClient:         ss.dataClient,
+		GraphClient:        ss.graphClient,
+		TransactionClient:  ss.transactionClient,
+		HealthClient:       ss.healthClient,
+		AdminClient:        ss.adminClient,
+		BulkImportClient:   ss.bulkImportClient,
+		LoaderClient:       ss.loaderClient,
 		GetSessionID:       func() uint64 { return c.sessions.GetSessionID() },
 		GetServerVersion:   func() string { return c.sessions.GetServerVersion() },
 		GetClientSessionID: c.currentClientSessionID,
 		GetDefaultGraph:    func() string { return c.sessions.GetDefaultGraph() },
 		GetTimeout:         func() int { return c.config.TimeoutSeconds() },
+		GetTimeoutDuration: func() time.Duration { return c.config.Timeout },
 		SetDefaultGraph:    func(name string) { c.sessions.SetDefaultGraph(name) },
 		UpdateActivity:     func() { c.sessions.UpdateActivity() },
 		IsLoggedIn:         func() bool { return c.sessions.IsLoggedIn() },
+		ExtraMetadata:      []string{ClientHeader, clientHeaderValue},
 	}
 
 	// Initialize all services
-	c.sessionSvc = services.NewSessionService(ctx)
-	c.querySvc = services.NewQueryService(ctx)
-	c.graphSvc = services.NewGraphService(ctx)
-	c.transactionSvc = services.NewTransactionService(ctx)
-	c.dataSvc = services.NewDataService(ctx)
-	c.healthSvc = services.NewHealthService(ctx)
-	c.adminSvc = services.NewAdminService(ctx)
-	c.bulkImportSvc = services.NewBulkImportService(ctx)
-	c.loaderSvc = services.NewLoaderService(ctx)
+	ss.sessionSvc = services.NewSessionService(ctx)
+	ss.querySvc = services.NewQueryService(ctx)
+	ss.graphSvc = services.NewGraphService(ctx)
+	ss.transactionSvc = services.NewTransactionService(ctx)
+	ss.dataSvc = services.NewDataService(ctx)
+	ss.healthSvc = services.NewHealthService(ctx)
+	ss.adminSvc = services.NewAdminService(ctx)
+	ss.bulkImportSvc = services.NewBulkImportService(ctx)
+	ss.loaderSvc = services.NewLoaderService(ctx)
+
+	c.svcSet.Store(ss)
+	return ss
 }
 
 // Close closes the client and all connections.
@@ -218,6 +245,7 @@ func (c *Client) Close() error {
 		defer cancel()
 		c.Logout(ctx)
 	}
+	c.clearFollowerSessions()
 	return c.pool.Close()
 }
 
@@ -237,14 +265,21 @@ func (c *Client) Connect(ctx context.Context) error {
 
 // Login authenticates with the database and creates a session.
 func (c *Client) Login(ctx context.Context, username, password string) (*Session, error) {
+	c.reconnectMu.Lock()
+	defer c.reconnectMu.Unlock()
+	return c.loginLocked(ctx, username, password, c.config.DefaultGraph)
+}
+
+// loginLocked performs authentication and publishes the refreshed service set.
+// Caller must hold c.reconnectMu.
+func (c *Client) loginLocked(ctx context.Context, username, password, defaultGraph string) (*Session, error) {
 	conn, err := c.getConn()
 	if err != nil {
 		return nil, err
 	}
-	c.initClients(conn)
+	ss := c.initClients(conn)
 
-	defaultGraph := c.config.DefaultGraph
-	svcSession, err := c.sessionSvc.Login(ctx, username, password, defaultGraph)
+	svcSession, err := ss.sessionSvc.Login(ctx, username, password, defaultGraph)
 	if err != nil {
 		return nil, NewError(0, "login failed", err)
 	}
@@ -254,6 +289,10 @@ func (c *Client) Login(ctx context.Context, username, password string) (*Session
 	c.storedUsername = username
 	c.storedPassword = password
 	c.credMu.Unlock()
+
+	// Drop any cached per-follower sessions so subsequent follower reads
+	// authenticate under the current credentials/session.
+	c.clearFollowerSessions()
 
 	// Register session with SessionManager
 	session := c.sessions.Login(ctx, svcSession.ID, svcSession.ServerVersion, svcSession.Roles, svcSession.DefaultGraph, &ClusterInfo{
@@ -283,6 +322,12 @@ func (c *Client) withAutoReconnect(ctx context.Context, rule resendRule, fn func
 	// if another goroutine already re-logged in (the id rotates on login), this
 	// caller skips its own re-login and just retries.
 	sid := c.sessions.GetSessionID()
+	// The pool's generation before the call: when it fails as unreachable,
+	// the pool rebuilds only if no other call did since (once per burst).
+	var gen uint64
+	if c.pool != nil {
+		gen = c.pool.Generation()
+	}
 
 	err := fn()
 	if err == nil {
@@ -294,8 +339,6 @@ func (c *Client) withAutoReconnect(ctx context.Context, rule resendRule, fn func
 	if s, ok := grpcStatusOf(err); ok {
 		grpcCode = s.Code()
 	}
-	errMsg := strings.ToLower(err.Error())
-
 	user, _ := c.storedCredentials()
 	if grpcCode == codes.Unauthenticated && user != "" {
 		// Re-login (single-flight) and restore the active graph. A re-login
@@ -334,15 +377,12 @@ func (c *Client) withAutoReconnect(ctx context.Context, rule resendRule, fn func
 		return c.retryOnLeaderChange(ctx, rule, fn, err)
 	}
 
-	isUnavailable := grpcCode == codes.Unavailable ||
-		strings.Contains(errMsg, "connection reset by peer") ||
-		strings.Contains(errMsg, "socket closed") ||
-		strings.Contains(errMsg, "transport is closing")
+	isUnavailable := isUnreachable(err)
 	if isUnavailable && c.pool != nil {
-		// Rebuild every channel so the next call gets a fresh one.
-		// Do NOT retry the current call — caller decides. ForceReconnectAll
-		// has its own pool mutex, so no client-level lock is needed here.
-		c.pool.ForceReconnectAll()
+		// Rebuild the channels so the next call gets a fresh one, once per
+		// burst of failures (reconnectAfterFailure). Do NOT retry the
+		// current call — caller decides.
+		c.pool.reconnectAfterFailure(gen)
 	}
 
 	return err
@@ -384,10 +424,7 @@ func (c *Client) retryOnLeaderChange(ctx context.Context, rule resendRule, fn fu
 	// no leader is reported yet (mid-election) or HAService is unavailable (older server), so the
 	// reactive path remains the robust backstop.
 	if idx, ok := c.proactiveLeaderIdx(ctx); ok {
-		c.mu.Lock()
-		c.activeHostIdx = idx
-		c.mu.Unlock()
-		if rerr := c.reloginActiveHost(ctx); rerr == nil {
+		if rerr := c.setActiveHostAndRelogin(ctx, idx); rerr == nil {
 			rerr := fn()
 			if rerr == nil {
 				return nil // landed on the leader directly, no rotation
@@ -395,6 +432,8 @@ func (c *Client) retryOnLeaderChange(ctx context.Context, rule resendRule, fn fu
 			if !mayGoOn(rerr) {
 				return rerr // the leader answered a call that may have run: never send it again
 			}
+			lastErr = rerr
+		} else {
 			lastErr = rerr
 		}
 		// the jump did not stick (stale status, not-yet-ready leader, or a
@@ -433,17 +472,30 @@ func capLeaderBackoff(d time.Duration) time.Duration {
 	return d
 }
 
+// setActiveHostAndRelogin pins the active host to idx and re-establishes a
+// session there under reconnectMu so concurrent leader failovers serialize.
+func (c *Client) setActiveHostAndRelogin(ctx context.Context, idx int) error {
+	c.reconnectMu.Lock()
+	defer c.reconnectMu.Unlock()
+	c.mu.Lock()
+	c.activeHostIdx = idx
+	c.mu.Unlock()
+	return c.reloginActiveHostLocked(ctx)
+}
+
 // rotateActiveHostAndRelogin advances the pinned endpoint to the next configured
 // host and re-establishes a session there. Login re-targets the service clients via
 // getConn (which now reads the advanced activeHostIdx), so this both moves routing
 // and refreshes the per-node session.
 func (c *Client) rotateActiveHostAndRelogin(ctx context.Context) error {
+	c.reconnectMu.Lock()
+	defer c.reconnectMu.Unlock()
 	c.mu.Lock()
 	if n := len(c.config.Hosts); n > 0 {
 		c.activeHostIdx = (c.activeHostIdx + 1) % n
 	}
 	c.mu.Unlock()
-	return c.reloginActiveHost(ctx)
+	return c.reloginActiveHostLocked(ctx)
 }
 
 // reloginActiveHost re-establishes a session at the CURRENT activeHostIdx and re-points the service
@@ -451,6 +503,14 @@ func (c *Client) rotateActiveHostAndRelogin(ctx context.Context) error {
 // Used by both rotation (after advancing the index) and proactive leader routing (after jumping the
 // index straight to the GetStatus-reported leader).
 func (c *Client) reloginActiveHost(ctx context.Context) error {
+	c.reconnectMu.Lock()
+	defer c.reconnectMu.Unlock()
+	return c.reloginActiveHostLocked(ctx)
+}
+
+// reloginActiveHostLocked re-establishes a session at the current activeHostIdx
+// and restores the active graph. Caller must hold c.reconnectMu.
+func (c *Client) reloginActiveHostLocked(ctx context.Context) error {
 	// Restore the authoritative active graph (sessions.GetDefaultGraph is updated
 	// by both UseGraph and Gql "USE GRAPH ..."), and re-login under the
 	// single-flight credentials accessor — consistent with autoReconnect.
@@ -465,11 +525,15 @@ func (c *Client) reloginActiveHost(ctx context.Context) error {
 		c.initClients(conn)
 		return nil
 	}
-	if _, err := c.Login(ctx, user, pass); err != nil {
+	// Pass empty defaultGraph so a dropped initial config.DefaultGraph cannot
+	// fail re-login with NOT_FOUND; restore savedGraph explicitly via UseGraph.
+	if _, err := c.loginLocked(ctx, user, pass, ""); err != nil {
 		return err
 	}
 	if savedGraph != "" && savedGraph != "__system__" {
-		_ = c.UseGraph(ctx, savedGraph)
+		if err := c.UseGraph(ctx, savedGraph); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -502,7 +566,9 @@ func (c *Client) autoReconnect(ctx context.Context, expiredSessionID uint64) err
 	orphanCSID, orphanGraph := c.detachLostTransactions(expiredSessionID)
 
 	user, pass := c.storedCredentials()
-	if _, loginErr := c.Login(ctx, user, pass); loginErr != nil {
+	// Pass empty defaultGraph so a dropped initial config.DefaultGraph cannot
+	// fail re-login with NOT_FOUND; restore activeGraph explicitly via UseGraph.
+	if _, loginErr := c.loginLocked(ctx, user, pass, ""); loginErr != nil {
 		return loginErr
 	}
 	if orphanCSID != "" {
@@ -531,18 +597,22 @@ func (c *Client) Logout(ctx context.Context) error {
 		return nil
 	}
 
-	err := c.sessionSvc.Logout(ctx)
+	err := c.svcs().sessionSvc.Logout(ctx)
 	if err != nil {
 		return NewError(0, "logout failed", err)
 	}
 
 	c.sessions.Logout()
+	if c.txManager != nil {
+		c.txManager.ClearAll()
+	}
+	c.clearFollowerSessions()
 	return nil
 }
 
 // Ping sends a ping to the server and returns the latency in nanoseconds.
 func (c *Client) Ping(ctx context.Context) (int64, error) {
-	latency, err := c.sessionSvc.Ping(ctx)
+	latency, err := c.svcs().sessionSvc.Ping(ctx)
 	if err != nil {
 		return 0, NewError(0, "ping failed", err)
 	}
@@ -611,7 +681,7 @@ func (c *Client) gqlUnchecked(ctx context.Context, query string, config *QueryCo
 	err := c.retryReadWhileIndexLoads(ctx, config, nil, func() error {
 		return c.withAutoReconnect(ctx, rule, func() error {
 			svcConfig := c.convertToServiceQueryConfig(config)
-			svcResp, err := c.querySvc.Gql(ctx, query, svcConfig, c.newParameterAdapter,
+			svcResp, err := c.svcs().querySvc.Gql(ctx, query, svcConfig, c.newParameterAdapter,
 				c.sessions.GetDefaultGraph, func() int { return c.config.TimeoutSeconds() })
 			if err != nil {
 				return err
@@ -647,7 +717,7 @@ func (c *Client) GqlStream(ctx context.Context, query string, config *QueryConfi
 	err := c.retryReadWhileIndexLoads(ctx, config, func() bool { return !delivered }, func() error {
 		return c.withAutoReconnect(ctx, rule, func() error {
 			svcConfig := c.convertToServiceQueryConfig(config)
-			return c.querySvc.GqlStream(ctx, query, svcConfig, func(svcResp *services.Response) error {
+			return c.svcs().querySvc.GqlStream(ctx, query, svcConfig, func(svcResp *services.Response) error {
 				delivered = true
 				resp := c.convertFromServiceResponse(svcResp)
 				return callback(resp)
@@ -707,56 +777,74 @@ func (c *Client) retryReadWhileIndexLoads(ctx context.Context, config *QueryConf
 
 // Explain returns the execution plan for a query.
 func (c *Client) Explain(ctx context.Context, query string, config *QueryConfig) (string, error) {
-	if err := c.checkGraphSwitch(query); err != nil {
+	res, err := c.ExplainWithResult(ctx, query, config)
+	if err != nil {
 		return "", err
 	}
+	return res.Plan, nil
+}
+
+// ExplainWithResult returns the execution plan, timing, and warnings for a query.
+func (c *Client) ExplainWithResult(ctx context.Context, query string, config *QueryConfig) (*ExplainResult, error) {
+	if err := c.checkGraphSwitch(query); err != nil {
+		return nil, err
+	}
 	if query == "" {
-		return "", ErrEmptyQuery
+		return nil, ErrEmptyQuery
 	}
 
 	if err := c.transactionSignInLost(transactionIDOf(config)); err != nil {
-		return "", err
+		return nil, err
 	}
 
-	var plan string
+	var result *ExplainResult
 	err := c.withAutoReconnect(ctx, resendRule{readOnly: isReadOnlyRequest(config), transactionID: transactionIDOf(config)}, func() error {
 		svcConfig := c.convertToServiceQueryConfig(config)
 		var e error
-		plan, e = c.querySvc.Explain(ctx, query, svcConfig, c.newParameterAdapter,
+		result, e = c.svcs().querySvc.ExplainWithResult(ctx, query, svcConfig, c.newParameterAdapter,
 			c.sessions.GetDefaultGraph, func() int { return c.config.TimeoutSeconds() })
 		return e
 	})
 	if err != nil {
-		return "", NewError(0, "explain failed", err)
+		return nil, NewError(0, "explain failed", err)
 	}
-	return plan, nil
+	return result, nil
 }
 
 // Profile executes a query with profiling and returns statistics.
 func (c *Client) Profile(ctx context.Context, query string, config *QueryConfig) (string, error) {
-	if err := c.checkGraphSwitch(query); err != nil {
+	res, err := c.ProfileWithResult(ctx, query, config)
+	if err != nil {
 		return "", err
 	}
+	return res.Profile, nil
+}
+
+// ProfileWithResult executes a query with profiling and returns statistics, timing, and warnings.
+func (c *Client) ProfileWithResult(ctx context.Context, query string, config *QueryConfig) (*ProfileResult, error) {
+	if err := c.checkGraphSwitch(query); err != nil {
+		return nil, err
+	}
 	if query == "" {
-		return "", ErrEmptyQuery
+		return nil, ErrEmptyQuery
 	}
 
 	if err := c.transactionSignInLost(transactionIDOf(config)); err != nil {
-		return "", err
+		return nil, err
 	}
 
-	var profile string
+	var result *ProfileResult
 	err := c.withAutoReconnect(ctx, resendRule{readOnly: isReadOnlyRequest(config), transactionID: transactionIDOf(config)}, func() error {
 		svcConfig := c.convertToServiceQueryConfig(config)
 		var e error
-		profile, e = c.querySvc.Profile(ctx, query, svcConfig, c.newParameterAdapter,
+		result, e = c.svcs().querySvc.ProfileWithResult(ctx, query, svcConfig, c.newParameterAdapter,
 			c.sessions.GetDefaultGraph, func() int { return c.config.TimeoutSeconds() })
 		return e
 	})
 	if err != nil {
-		return "", NewError(0, "profile failed", err)
+		return nil, NewError(0, "profile failed", err)
 	}
-	return profile, nil
+	return result, nil
 }
 
 // =============================================================================
@@ -775,7 +863,12 @@ func (c *Client) CreateGraph(ctx context.Context, name string, graphType GraphTy
 // `ALTER GRAPH <name> SET EDGE_ID ENABLED|DISABLED` via GQL.
 // When edgeId is EdgeIdUnset the EDGE_ID setting is left untouched.
 func (c *Client) CreateGraphWithEdgeId(ctx context.Context, name string, graphType GraphType, description string, edgeId EdgeIdMode) error {
-	success, message, err := c.graphSvc.CreateGraph(ctx, name, graphType, description)
+	if edgeId != EdgeIdUnset {
+		if err := validateGqlIdentifier("graph name", name); err != nil {
+			return err
+		}
+	}
+	success, message, err := c.svcs().graphSvc.CreateGraph(ctx, name, graphType, description)
 	if err != nil {
 		return NewError(0, "create graph failed", err)
 	}
@@ -796,7 +889,7 @@ func (c *Client) CreateGraphWithEdgeId(ctx context.Context, name string, graphTy
 
 // DropGraph deletes a graph.
 func (c *Client) DropGraph(ctx context.Context, name string, ifExists bool) error {
-	success, message, err := c.graphSvc.DropGraph(ctx, name, ifExists)
+	success, message, err := c.svcs().graphSvc.DropGraph(ctx, name, ifExists)
 	if err != nil {
 		return NewError(0, "drop graph failed", err)
 	}
@@ -808,16 +901,26 @@ func (c *Client) DropGraph(ctx context.Context, name string, ifExists bool) erro
 
 // UseGraph sets the current graph for the session.
 func (c *Client) UseGraph(ctx context.Context, name string) error {
-	success, message, err := c.graphSvc.UseGraph(ctx, name)
+	res, err := c.UseGraphWithResult(ctx, name)
 	if err != nil {
-		return NewError(0, "use graph failed", err)
+		return err
 	}
-	if !success {
-		return NewError(0, message, nil)
+	if !res.Success {
+		return NewError(0, res.Message, nil)
 	}
 	// The active graph is tracked authoritatively in sessions (GraphService
 	// calls SetDefaultGraph); autoReconnect restores from there.
 	return nil
+}
+
+// UseGraphWithResult sets the current graph for the session and returns the
+// full server answer, including warnings (e.g. when selecting a DEGRADED graph).
+func (c *Client) UseGraphWithResult(ctx context.Context, name string) (*UseGraphResult, error) {
+	res, err := c.svcs().graphSvc.UseGraphWithResult(ctx, name)
+	if err != nil {
+		return nil, NewError(0, "use graph failed", err)
+	}
+	return res, nil
 }
 
 // ListGraphs returns all available graphs.
@@ -852,6 +955,7 @@ func (c *Client) ListGraphs(ctx context.Context) ([]*GraphInfo, error) {
 			EdgeCount:        longCol(row, "edge_count"),
 			Description:      strCol(row, "comment"),
 			BoundedGraphType: bounded,
+			Warnings:         append([]string(nil), resp.Warnings...),
 		})
 	}
 	return graphs, nil
@@ -937,23 +1041,38 @@ func longCol(row *Row, col string) int64 {
 // An expired sign-in is signed in again, and Begin is sent again only when the
 // server refused it before running it (executed=false): the caller asked for
 // this transaction. No other path of the driver begins one.
+//
+// The number the server hands out is never one this client still has open or
+// has marked lost (TransactionManager.BeginNew): each server numbers its own
+// transactions, and a server after a restart can hand out a lost
+// transaction's number — recorded, every call of the new transaction would be
+// refused as lost. Such a new transaction is empty: it is rolled back on the
+// server and the server is asked again, at most the number of numbers this
+// client holds plus two times.
 func (c *Client) BeginTransaction(ctx context.Context, graphName string, readOnly bool, timeout int) (*Transaction, error) {
-	var result *services.BeginTransactionResult
-	err := c.withAutoReconnect(ctx, resendRule{}, func() error {
-		var e error
-		result, e = c.transactionSvc.BeginTransaction(ctx, graphName, readOnly, timeout)
-		return e
-	})
-	if err != nil {
-		return nil, NewError(0, "begin transaction failed", err)
+	tries := c.txManager.TakenCount() + 2
+	for i := 0; i < tries; i++ {
+		var result *services.BeginTransactionResult
+		err := c.withAutoReconnect(ctx, resendRule{}, func() error {
+			var e error
+			result, e = c.svcs().transactionSvc.BeginTransaction(ctx, graphName, readOnly, timeout)
+			return e
+		})
+		if err != nil {
+			return nil, NewError(0, "begin transaction failed", err)
+		}
+		tx := c.txManager.BeginNew(result.TransactionID, result.SessionID, result.GraphName, result.ReadOnly, result.Timeout)
+		if tx != nil {
+			// Surface the per-client logical session id on the returned tx
+			// (transaction-branch ergonomic, see TRANSACTIONS_DRIVER_GUIDE.md).
+			tx.ClientSessionID = c.currentClientSessionID()
+			return tx, nil
+		}
+		if _, err := c.svcs().transactionSvc.Rollback(ctx, result.TransactionID); err != nil {
+			return nil, NewError(0, fmt.Sprintf("begin transaction failed: the server handed out number %d, which names a transaction this client lost or still has open, and rolling the new, empty transaction back failed", result.TransactionID), err)
+		}
 	}
-
-	// Create transaction using transaction manager
-	tx := c.txManager.Begin(result.TransactionID, result.SessionID, result.GraphName, result.ReadOnly, result.Timeout)
-	// Surface the per-client logical session id on the returned tx
-	// (transaction-branch ergonomic, see TRANSACTIONS_DRIVER_GUIDE.md).
-	tx.ClientSessionID = c.currentClientSessionID()
-	return tx, nil
+	return nil, NewError(0, fmt.Sprintf("begin transaction failed: the server handed out, %d times in a row, the number of a transaction this client lost or still has open; each of these new transactions was rolled back. Begin again later, or use a new client", tries), nil)
 }
 
 // ClientSessionID returns the stable per-client logical session id surfaced
@@ -1025,7 +1144,7 @@ func (c *Client) discardOrphanTransaction(ctx context.Context, orphanClientSessi
 	md := metadata.Pairs("session-id", strconv.FormatUint(sid, 10), "x-ultipa-session-id", orphanClientSessionID)
 	rctx, cancel := context.WithTimeout(metadata.NewOutgoingContext(context.WithoutCancel(ctx), md), 10*time.Second)
 	defer cancel()
-	_, _ = c.queryClient.Gql(rctx, &pb.GqlRequest{Gql: "ROLLBACK", GraphName: graphName, SessionId: sid})
+	_, _ = c.svcs().queryClient.Gql(rctx, &pb.GqlRequest{Gql: "ROLLBACK", GraphName: graphName, SessionId: sid})
 }
 
 // newClientSessionID generates a UUID v4 hex string for use as the
@@ -1075,7 +1194,7 @@ func (c *Client) CommitWithResult(ctx context.Context, transactionID uint64) (*C
 		return nil, err
 	}
 	sid := c.sessions.GetSessionID()
-	res, err := c.transactionSvc.CommitWithResult(ctx, transactionID)
+	res, err := c.svcs().transactionSvc.CommitWithResult(ctx, transactionID)
 	if err != nil {
 		if tse := c.transactionSignInExpired(ctx, sid, transactionID, err); tse != nil {
 			return nil, tse
@@ -1124,7 +1243,7 @@ func (c *Client) Rollback(ctx context.Context, transactionID uint64) (bool, erro
 		return false, err
 	}
 	sid := c.sessions.GetSessionID()
-	success, err := c.transactionSvc.Rollback(ctx, transactionID)
+	success, err := c.svcs().transactionSvc.Rollback(ctx, transactionID)
 	if err != nil {
 		if tse := c.transactionSignInExpired(ctx, sid, transactionID, err); tse != nil {
 			return false, tse
@@ -1196,7 +1315,7 @@ func (c *Client) ListTransactions(ctx context.Context) ([]*TransactionInfo, erro
 	var svcTxs []*services.TransactionInfo
 	err := c.withAutoReconnect(ctx, resendRule{readOnly: true}, func() error {
 		var e error
-		svcTxs, e = c.transactionSvc.ListTransactions(ctx)
+		svcTxs, e = c.svcs().transactionSvc.ListTransactions(ctx)
 		return e
 	})
 	if err != nil {
@@ -1258,7 +1377,9 @@ func (c *Client) WithTransactionRetry(ctx context.Context, graphName string, rea
 			// (a *PartlyCommittedError, never retried: part of it is stored)
 			// or lost with its sign-in (never retried: the caller decides).
 		} else {
-			c.Rollback(ctx, tx.ID)
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			c.Rollback(rbCtx, tx.ID)
+			cancel()
 		}
 
 		if attempt >= retryOnConflict || !IsWriteConflict(err) {
@@ -1338,8 +1459,7 @@ func (c *Client) ShowTransactions(ctx context.Context) ([]*TransactionRow, error
 // ShowTransactions (e.g. "tx_a396c531-..."), distinct from the uint64
 // returned by BeginTransaction.
 func (c *Client) KillTransaction(ctx context.Context, transactionID string) (*Response, error) {
-	escaped := strings.ReplaceAll(transactionID, "'", "''")
-	return c.gqlUnchecked(ctx, "KILL TRANSACTION '"+escaped+"'", nil)
+	return c.gqlUnchecked(ctx, "KILL TRANSACTION "+quoteGqlString(transactionID), nil)
 }
 
 // ResetTransactions rolls back every active transaction via
@@ -1375,7 +1495,7 @@ func (c *Client) InsertNodes(ctx context.Context, graphName string, nodes []*Nod
 		svcConfig.BulkImportSessionID = config.BulkImportSessionID
 	}
 
-	result, err := c.dataSvc.InsertNodes(ctx, graphName, svcNodes, svcConfig, c.convertProperties)
+	result, err := c.svcs().dataSvc.InsertNodes(ctx, graphName, svcNodes, svcConfig, c.convertProperties)
 	if err != nil {
 		return nil, NewError(0, "insert nodes failed", err)
 	}
@@ -1385,6 +1505,7 @@ func (c *Client) InsertNodes(ctx context.Context, graphName string, nodes []*Nod
 		NodeIDs:   result.NodeIDs,
 		NodeCount: result.NodesCreated,
 		Message:   result.Message,
+		Warnings:  result.Warnings,
 	}, nil
 }
 
@@ -1413,15 +1534,18 @@ func (c *Client) InsertEdges(ctx context.Context, graphName string, edges []*Edg
 		svcConfig.BulkImportSessionID = config.BulkImportSessionID
 	}
 
-	result, err := c.dataSvc.InsertEdges(ctx, graphName, svcEdges, svcConfig, c.convertProperties)
+	result, err := c.svcs().dataSvc.InsertEdges(ctx, graphName, svcEdges, svcConfig, c.convertProperties)
 	if err != nil {
 		return nil, NewError(0, "insert edges failed", err)
 	}
 
 	return &InsertEdgesResult{
-		Success:   result.Success,
-		EdgeCount: result.EdgesCreated,
-		Message:   result.Message,
+		Success:      result.Success,
+		EdgeIDs:      result.EdgeIDs,
+		EdgeCount:    result.EdgesCreated,
+		Message:      result.Message,
+		SkippedCount: result.SkippedCount,
+		Warnings:     result.Warnings,
 	}, nil
 }
 
@@ -1481,7 +1605,7 @@ func (c *Client) DeleteNodesByCondition(ctx context.Context, labels []string, wh
 	if !noLabels {
 		parts := make([]string, len(labels))
 		for i, l := range labels {
-			parts[i] = "`" + l + "`"
+			parts[i] = quoteLabel(l)
 		}
 		gql += ":" + strings.Join(parts, "|")
 	}
@@ -1535,7 +1659,7 @@ func (c *Client) DeleteEdgesByCondition(ctx context.Context, label string, where
 	}
 	gql := "MATCH ()-[e"
 	if !noLabel {
-		gql += ":`" + label + "`"
+		gql += ":" + quoteLabel(label)
 	}
 	gql += "]->()"
 	if !noWhere {
@@ -1573,24 +1697,14 @@ func deleteConfigToQueryConfig(dc *DeleteConfig) *types.QueryConfig {
 	return &qc
 }
 
-// formatStringList escapes single quotes and backslashes for safe GQL
-// injection, returning `'id1', 'id2', ...`.
+// formatStringList escapes strings for safe GQL string list literals,
+// returning `'id1', 'id2', ...`.
 func formatStringList(ids []string) string {
-	var sb strings.Builder
+	parts := make([]string, len(ids))
 	for i, id := range ids {
-		if i > 0 {
-			sb.WriteString(", ")
-		}
-		sb.WriteByte('\'')
-		for _, ch := range id {
-			if ch == '\'' || ch == '\\' {
-				sb.WriteByte('\\')
-			}
-			sb.WriteRune(ch)
-		}
-		sb.WriteByte('\'')
+		parts[i] = quoteGqlString(id)
 	}
-	return sb.String()
+	return strings.Join(parts, ", ")
 }
 
 // reshapeEdgeDelete converts a raw 5-column edge-delete Response
@@ -1666,6 +1780,16 @@ func reshapeEdgeDelete(raw *Response) *Response {
 // The callback receives chunks of JSON Lines data. The final chunk will have IsFinal=true
 // and contain export statistics.
 func (c *Client) Export(ctx context.Context, config *ExportConfig, callback func(*ExportResult) error) error {
+	if config == nil {
+		config = &ExportConfig{}
+	}
+	if config.GraphName == "" {
+		return NewError(0, "export failed: graph name is required", nil)
+	}
+	if callback == nil {
+		return NewError(0, "export failed: callback must not be nil", nil)
+	}
+
 	svcConfig := &services.ExportConfig{
 		GraphName:       config.GraphName,
 		BatchSize:       config.BatchSize,
@@ -1676,7 +1800,7 @@ func (c *Client) Export(ctx context.Context, config *ExportConfig, callback func
 		IncludeMetadata: config.IncludeMetadata,
 	}
 
-	err := c.dataSvc.Export(ctx, svcConfig, func(chunk *services.ExportChunk) error {
+	err := c.svcs().dataSvc.Export(ctx, svcConfig, func(chunk *services.ExportChunk) error {
 		result := &ExportResult{
 			Data:    chunk.Data,
 			IsFinal: chunk.IsFinal,
@@ -1711,11 +1835,21 @@ func (c *Client) Export(ctx context.Context, config *ExportConfig, callback func
 
 // HealthCheck performs a health check for a service.
 func (c *Client) HealthCheck(ctx context.Context, service string) (HealthStatus, error) {
-	status, err := c.healthSvc.HealthCheck(ctx, service)
+	status, err := c.svcs().healthSvc.HealthCheck(ctx, service)
 	if err != nil {
 		return HealthStatusUnknown, NewError(0, "health check failed", err)
 	}
 	return HealthStatus(status), nil
+}
+
+// HealthCheckDetails performs a health check and returns the full response,
+// including degraded/unavailable graph lists and summary message.
+func (c *Client) HealthCheckDetails(ctx context.Context, service string) (*HealthCheckResult, error) {
+	res, err := c.svcs().healthSvc.HealthCheckDetails(ctx, service)
+	if err != nil {
+		return nil, NewError(0, "health check failed", err)
+	}
+	return res, nil
 }
 
 // Watch watches the health status of a service and returns a HealthWatcher.
@@ -1727,7 +1861,7 @@ func (c *Client) Watch(ctx context.Context, service string) (*HealthWatcher, err
 
 	// Start watching in a goroutine
 	go func() {
-		err := c.healthSvc.Watch(ctx, service, func(status int32) error {
+		err := c.svcs().healthSvc.Watch(ctx, service, func(status int32) error {
 			select {
 			case watcher.Status <- HealthStatus(status):
 				return nil
@@ -1749,7 +1883,7 @@ func (c *Client) Watch(ctx context.Context, service string) (*HealthWatcher, err
 
 // WatchWithCallback watches health status and calls callback on changes.
 func (c *Client) WatchWithCallback(ctx context.Context, service string, callback func(HealthStatus) error) error {
-	err := c.healthSvc.Watch(ctx, service, func(status int32) error {
+	err := c.svcs().healthSvc.Watch(ctx, service, func(status int32) error {
 		return callback(HealthStatus(status))
 	})
 
@@ -1765,7 +1899,7 @@ func (c *Client) WatchWithCallback(ctx context.Context, service string, callback
 
 // WarmupParser warms up the parser cache.
 func (c *Client) WarmupParser(ctx context.Context, count int) error {
-	err := c.adminSvc.WarmupParser(ctx, count)
+	err := c.svcs().adminSvc.WarmupParser(ctx, count)
 	if err != nil {
 		return NewError(0, "warmup parser failed", err)
 	}
@@ -1774,7 +1908,7 @@ func (c *Client) WarmupParser(ctx context.Context, count int) error {
 
 // GetCacheStats retrieves cache statistics.
 func (c *Client) GetCacheStats(ctx context.Context, cacheType CacheType) (*CacheStats, error) {
-	stats, err := c.adminSvc.GetCacheStats(ctx, int32(cacheType))
+	stats, err := c.svcs().adminSvc.GetCacheStats(ctx, int32(cacheType))
 	if err != nil {
 		return nil, NewError(0, "get cache stats failed", err)
 	}
@@ -1813,7 +1947,7 @@ func (c *Client) GetCacheStats(ctx context.Context, cacheType CacheType) (*Cache
 
 // ClearCache clears the specified cache.
 func (c *Client) ClearCache(ctx context.Context, cacheType CacheType) error {
-	err := c.adminSvc.ClearCache(ctx, int32(cacheType))
+	err := c.svcs().adminSvc.ClearCache(ctx, int32(cacheType))
 	if err != nil {
 		return NewError(0, "clear cache failed", err)
 	}
@@ -1822,7 +1956,7 @@ func (c *Client) ClearCache(ctx context.Context, cacheType CacheType) error {
 
 // GetStatistics retrieves database statistics.
 func (c *Client) GetStatistics(ctx context.Context, graphName string) (*Statistics, error) {
-	stats, err := c.adminSvc.GetStatistics(ctx, graphName)
+	stats, err := c.svcs().adminSvc.GetStatistics(ctx, graphName)
 	if err != nil {
 		return nil, NewError(0, "get statistics failed", err)
 	}
@@ -1832,12 +1966,13 @@ func (c *Client) GetStatistics(ctx context.Context, graphName string) (*Statisti
 		EdgeCount:       uint64(stats.EdgeCount),
 		LabelCounts:     stats.LabelCounts,
 		EdgeLabelCounts: stats.EdgeLabelCounts,
+		Warnings:        stats.Warnings,
 	}, nil
 }
 
 // InvalidatePermissionCache invalidates permission cache for a user.
 func (c *Client) InvalidatePermissionCache(ctx context.Context, username string) error {
-	err := c.adminSvc.InvalidatePermissionCache(ctx, username)
+	err := c.svcs().adminSvc.InvalidatePermissionCache(ctx, username)
 	if err != nil {
 		return NewError(0, "invalidate permission cache failed", err)
 	}
@@ -1846,19 +1981,21 @@ func (c *Client) InvalidatePermissionCache(ctx context.Context, username string)
 
 // CompactResult represents the result of Compact operation.
 type CompactResult struct {
-	Success bool   // true if compaction was successful
-	Message string // additional status message
+	Success  bool     // true if compaction was successful
+	Message  string   // additional status message
+	Warnings []string // server warnings, if any
 }
 
 // Compact triggers manual compaction of the database storage.
 func (c *Client) Compact(ctx context.Context) (*CompactResult, error) {
-	result, err := c.adminSvc.Compact(ctx)
+	result, err := c.svcs().adminSvc.Compact(ctx)
 	if err != nil {
 		return nil, NewError(0, "compact failed", err)
 	}
 	return &CompactResult{
-		Success: result.Success,
-		Message: result.Message,
+		Success:  result.Success,
+		Message:  result.Message,
+		Warnings: result.Warnings,
 	}, nil
 }
 
@@ -1873,7 +2010,7 @@ type ComputeTopologyResult struct {
 // timeout: timeout duration (0 = check current status only)
 func (c *Client) WaitForComputeTopology(ctx context.Context, graphName string, timeout time.Duration) (*ComputeTopologyResult, error) {
 	timeoutMs := timeout.Milliseconds()
-	result, err := c.adminSvc.WaitForComputeTopology(ctx, graphName, timeoutMs)
+	result, err := c.svcs().adminSvc.WaitForComputeTopology(ctx, graphName, timeoutMs)
 	if err != nil {
 		return nil, NewError(0, "wait for compute topology failed", err)
 	}
@@ -1939,7 +2076,7 @@ type SystemMetrics struct {
 
 // GetSystemMetrics returns system-level metrics (CPU, memory, disk I/O, storage, network).
 func (c *Client) GetSystemMetrics(ctx context.Context) (*SystemMetrics, error) {
-	result, err := c.adminSvc.GetSystemMetrics(ctx)
+	result, err := c.svcs().adminSvc.GetSystemMetrics(ctx)
 	if err != nil {
 		return nil, NewError(0, "get system metrics failed", err)
 	}
@@ -2009,13 +2146,15 @@ func (c *Client) StartBulkImport(ctx context.Context, graphName string, opts *Bu
 		svcOpts = &services.BulkImportOptions{
 			EstimatedNodes: opts.EstimatedNodes,
 			EstimatedEdges: opts.EstimatedEdges,
+			MemtableSize:   opts.MemtableSize,
+			MaxMemtables:   opts.MaxMemtables,
 		}
 	}
 
 	var session *services.BulkImportSession
 	err := c.withAutoReconnect(ctx, resendRule{}, func() error {
 		var e error
-		session, e = c.bulkImportSvc.StartBulkImport(ctx, graphName, svcOpts)
+		session, e = c.svcs().bulkImportSvc.StartBulkImport(ctx, graphName, svcOpts)
 		return e
 	})
 	if err != nil {
@@ -2028,6 +2167,7 @@ func (c *Client) StartBulkImport(ctx context.Context, graphName string, opts *Bu
 		SessionID: session.SessionID,
 		Success:   session.Success,
 		Message:   session.Status,
+		Warnings:  session.Warnings,
 	}, nil
 }
 
@@ -2057,7 +2197,7 @@ func (c *Client) EndBulkImport(ctx context.Context, sessionID string, opts ...Bu
 	var result *services.EndBulkImportResult
 	attempts, waited, err := c.waitBulkCall(ctx, "end", sessionID, opts,
 		func(callCtx context.Context, capabilities []string) (bulkAnswer, error) {
-			r, e := c.bulkImportSvc.EndBulkImport(callCtx, sessionID, capabilities...)
+			r, e := c.svcs().bulkImportSvc.EndBulkImport(callCtx, sessionID, capabilities...)
 			if e != nil {
 				return bulkAnswer{}, e
 			}
@@ -2083,6 +2223,7 @@ func (c *Client) EndBulkImport(ctx context.Context, sessionID string, opts ...Bu
 		ProgressTotal: result.ProgressTotal,
 		Attempts:      attempts,
 		Waited:        waited,
+		Warnings:      result.Warnings,
 	}, nil
 }
 
@@ -2102,7 +2243,7 @@ func (c *Client) AbortBulkImport(ctx context.Context, sessionID string, opts ...
 	var result *services.AbortBulkImportResult
 	attempts, waited, err := c.waitBulkCall(ctx, "abort", sessionID, opts,
 		func(callCtx context.Context, capabilities []string) (bulkAnswer, error) {
-			r, e := c.bulkImportSvc.AbortBulkImportWithResult(callCtx, sessionID, capabilities...)
+			r, e := c.svcs().bulkImportSvc.AbortBulkImportWithResult(callCtx, sessionID, capabilities...)
 			if e != nil {
 				return bulkAnswer{}, e
 			}
@@ -2129,6 +2270,7 @@ func (c *Client) AbortBulkImport(ctx context.Context, sessionID string, opts ...
 		EdgesRemoved:  result.EdgesRemoved,
 		Attempts:      attempts,
 		Waited:        waited,
+		Warnings:      result.Warnings,
 	}, nil
 }
 
@@ -2138,7 +2280,7 @@ func (c *Client) GetBulkImportStatus(ctx context.Context, sessionID string) (*Bu
 	var result *services.BulkImportStatus
 	err := c.withAutoReconnect(ctx, resendRule{readOnly: true}, func() error {
 		var e error
-		result, e = c.bulkImportSvc.GetBulkImportStatus(ctx, sessionID)
+		result, e = c.svcs().bulkImportSvc.GetBulkImportStatus(ctx, sessionID)
 		return e
 	})
 	if err != nil {
@@ -2189,11 +2331,12 @@ func (c *Client) convertToServiceQueryConfig(config *QueryConfig) *services.Quer
 		return nil
 	}
 	return &services.QueryConfig{
-		GraphName:     config.GraphName,
-		TransactionID: config.TransactionID,
-		Timeout:       config.Timeout,
-		ReadOnly:      config.ReadOnly,
-		Parameters:    config.Parameters,
+		GraphName:      config.GraphName,
+		TransactionID:  config.TransactionID,
+		Timeout:        config.Timeout,
+		ReadOnly:       config.ReadOnly,
+		Parameters:     config.Parameters,
+		MaxPathResults: config.MaxPathResults,
 	}
 }
 
@@ -2203,11 +2346,15 @@ func (c *Client) convertFromServiceResponse(svcResp *services.Response) *Respons
 	for i, svcRow := range svcResp.Rows {
 		values := make([]*TypedValue, len(svcRow.Values))
 		for j, svcVal := range svcRow.Values {
-			values[j] = &TypedValue{
+			tv := &TypedValue{
 				Type:   PropertyType(svcVal.Type),
 				Data:   svcVal.Data,
 				IsNull: svcVal.IsNull,
 			}
+			if svcVal.WideCounts {
+				tv.SetWideCounts(true)
+			}
+			values[j] = tv
 		}
 		rows[i] = &Row{Values: values}
 	}

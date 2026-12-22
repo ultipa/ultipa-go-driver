@@ -2,6 +2,9 @@ package gqldb
 
 import (
 	"crypto/tls"
+	"fmt"
+	"math"
+	"runtime"
 	"time"
 )
 
@@ -30,11 +33,35 @@ type Config struct {
 	// Default is 64MB.
 	MaxRecvSize int
 
+	// InitialStreamWindowSize is the HTTP/2 receive window, in bytes, the client
+	// announces for each call: how much of a result the server may send before
+	// the client acknowledges it. A fixed window turns off gRPC's window
+	// probing, which sent two PING frames and a WINDOW_UPDATE each way on
+	// every short call. 0 means the default, 1 MiB. A negative value hands the
+	// sizing to gRPC (probing on; set InitialConnectionWindowSize negative too). A
+	// positive value must be at least 64 KiB. A stream's throughput is at most
+	// the window per round trip: 1 MiB over a 10 ms round trip is about
+	// 100 MB/s; raise it for large results over a long link.
+	InitialStreamWindowSize int
+
+	// InitialConnectionWindowSize is the receive window, in bytes, for the whole
+	// connection, shared by its calls. 0 means the default, 16 MiB; negative
+	// hands the sizing to gRPC, with InitialStreamWindowSize; a positive value must
+	// be at least 64 KiB.
+	InitialConnectionWindowSize int
+
 	// TLSConfig holds optional TLS configuration for secure connections.
 	TLSConfig *tls.Config
 
-	// PoolSize is the maximum number of connections per host.
-	// Default is 10.
+	// PoolSize is how many connections the client opens to each host. Calls
+	// go over the connection with the fewest calls running, so concurrent
+	// callers do not all queue behind one connection's reader and writer.
+	// 0 or less means the default: the number of CPUs, at most 8. One
+	// connection carries any number of concurrent calls; more connections
+	// help when many goroutines share one client. At most MaxPoolSize (64):
+	// a larger value opens 64. Before this release the setting was not used
+	// and every client opened one connection per host, so a large value set
+	// then now opens that many connections, up to the cap.
 	PoolSize int
 
 	// HealthCheckInterval is the interval between health checks.
@@ -112,7 +139,7 @@ func DefaultConfig() *Config {
 		Hosts:               []string{"localhost:9000"},
 		Timeout:             30 * time.Second,
 		MaxRecvSize:         64 * 1024 * 1024, // 64MB
-		PoolSize:            10,
+		PoolSize:            DefaultPoolSize(),
 		HealthCheckInterval: 30 * time.Second,
 		RetryCount:          3,
 		RetryDelay:          100 * time.Millisecond,
@@ -173,6 +200,15 @@ func (b *ConfigBuilder) MaxRecvSize(bytes int) *ConfigBuilder {
 	return b
 }
 
+// FlowControlWindows sets the HTTP/2 receive windows per call and per
+// connection, in bytes (see Config.InitialStreamWindowSize): 0 keeps a default,
+// negative hands the sizing to gRPC.
+func (b *ConfigBuilder) FlowControlWindows(stream, conn int) *ConfigBuilder {
+	b.config.InitialStreamWindowSize = stream
+	b.config.InitialConnectionWindowSize = conn
+	return b
+}
+
 // TLS sets the TLS configuration.
 func (b *ConfigBuilder) TLS(config *tls.Config) *ConfigBuilder {
 	b.config.TLSConfig = config
@@ -229,12 +265,72 @@ func (c *Config) Validate() error {
 		c.MaxRecvSize = 64 * 1024 * 1024 // Default to 64MB
 	}
 	if c.PoolSize <= 0 {
-		c.PoolSize = 10 // Default pool size
+		c.PoolSize = DefaultPoolSize()
+	}
+	if c.PoolSize > MaxPoolSize {
+		c.PoolSize = MaxPoolSize
+	}
+	if _, _, err := c.flowControlWindows(); err != nil {
+		return err
 	}
 	return nil
 }
 
+const (
+	// DefaultInitialWindowSize is the per-call HTTP/2 receive window.
+	DefaultInitialWindowSize = 1 << 20 // 1 MiB
+	// DefaultInitialConnWindowSize is the per-connection HTTP/2 receive window.
+	DefaultInitialConnWindowSize = 16 << 20 // 16 MiB
+	minFlowControlWindow         = 64 << 10
+)
+
+// flowControlWindows resolves InitialStreamWindowSize and InitialConnectionWindowSize:
+// the windows to set, or dynamic=true to leave the sizing to gRPC.
+func (c *Config) flowControlWindows() (stream, conn int32, err error) {
+	resolve := func(name string, v, def int) (int32, error) {
+		switch {
+		case v < 0:
+			return -1, nil
+		case v == 0:
+			return int32(def), nil
+		case v < minFlowControlWindow:
+			return 0, fmt.Errorf("gqldb: %s %d is below HTTP/2's minimum window of 65536 bytes (0 = default, negative = dynamic)", name, v)
+		case v > math.MaxInt32:
+			return 0, fmt.Errorf("gqldb: %s %d is above the largest HTTP/2 window, %d bytes", name, v, math.MaxInt32)
+		}
+		return int32(v), nil
+	}
+	if stream, err = resolve("InitialStreamWindowSize", c.InitialStreamWindowSize, DefaultInitialWindowSize); err != nil {
+		return 0, 0, err
+	}
+	if conn, err = resolve("InitialConnectionWindowSize", c.InitialConnectionWindowSize, DefaultInitialConnWindowSize); err != nil {
+		return 0, 0, err
+	}
+	if (stream < 0) != (conn < 0) {
+		return 0, 0, fmt.Errorf("gqldb: InitialStreamWindowSize and InitialConnectionWindowSize must both be fixed or both negative (dynamic): gRPC turns its window probing on or off for both together")
+	}
+	return stream, conn, nil
+}
+
+// MaxPoolSize is the most connections a client opens to one host.
+const MaxPoolSize = 64
+
+// DefaultPoolSize is the default number of connections per host: the number
+// of CPUs the process may use, at most 8.
+func DefaultPoolSize() int {
+	return min(runtime.GOMAXPROCS(0), 8)
+}
+
 // TimeoutSeconds returns the timeout in seconds as int (for gRPC compatibility).
+// Any positive sub-second timeout is rounded up to at least 1 second instead of
+// truncating to 0 ("no timeout").
 func (c *Config) TimeoutSeconds() int {
-	return int(c.Timeout.Seconds())
+	if c.Timeout <= 0 {
+		return 0
+	}
+	secs := (c.Timeout + time.Second - 1) / time.Second
+	if secs < 1 {
+		return 1
+	}
+	return int(secs)
 }

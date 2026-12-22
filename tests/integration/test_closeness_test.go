@@ -552,8 +552,8 @@ func TestClosenessFormula(t *testing.T) {
 
 	// For star+chain: Center is distance 1 to A,B,C,D; 2 to E; 3 to F
 	// closeness(Center) = (7-1) / (1+1+1+1+2+3) = 6/9 = 0.6667
-	// F is distance 3 to Center,A,B,C; 2 to D; 1 to E
-	// closeness(F) = 6 / (3+3+3+3+2+1) = 6/15 = 0.4
+	// F is distance 3 to Center; 4 to A,B,C; 2 to D; 1 to E
+	// closeness(F) = 6 / (3+4+4+4+2+1) = 6/18 = 1/3
 
 	scores := make(map[string]float64)
 	for _, row := range resp.Rows {
@@ -563,7 +563,7 @@ func TestClosenessFormula(t *testing.T) {
 	}
 
 	expectedCenter := 6.0 / 9.0 // 0.6667
-	expectedF := 6.0 / 15.0     // 0.4
+	expectedF := 6.0 / 18.0     // 1/3
 
 	centerScore := scores[ids[0]]
 	fScore := scores[ids[6]]

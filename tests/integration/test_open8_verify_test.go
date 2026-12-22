@@ -5,6 +5,8 @@ package integration
 import (
 	"context"
 	"fmt"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,16 +87,18 @@ func TestOpen8_1_SeedZeroMagicValue(t *testing.T) {
 	// Run LPA with seed=0 twice — results should differ (random) if seed=0 is magic
 	results := make([]string, 2)
 	for i := 0; i < 2; i++ {
-		resp, err := noAuthClient.Gql(ctx, `CALL algo.lpa({seed: 0}) YIELD nodeId, communityId`, qc)
+		resp, err := noAuthClient.Gql(ctx, `CALL algo.lpa({seed: 0}) YIELD nodeId, community`, qc)
 		if err != nil {
 			t.Fatalf("Run %d failed: %v", i, err)
 		}
-		s := ""
+		parts := make([]string, 0, resp.RowCount)
 		for _, row := range resp.Rows {
 			nid, _ := row.Get(0)
 			cid, _ := row.Get(1)
-			s += fmt.Sprintf("%v:%v,", nid, cid)
+			parts = append(parts, fmt.Sprintf("%v:%v", nid, cid))
 		}
+		sort.Strings(parts)
+		s := strings.Join(parts, ",")
 		results[i] = s
 		t.Logf("seed=0 run %d: %s", i, s)
 	}
@@ -102,22 +106,24 @@ func TestOpen8_1_SeedZeroMagicValue(t *testing.T) {
 	// Run with seed=42 twice — results should be identical (fixed)
 	fixedResults := make([]string, 2)
 	for i := 0; i < 2; i++ {
-		resp, err := noAuthClient.Gql(ctx, `CALL algo.lpa({seed: 42}) YIELD nodeId, communityId`, qc)
+		resp, err := noAuthClient.Gql(ctx, `CALL algo.lpa({seed: 42}) YIELD nodeId, community`, qc)
 		if err != nil {
 			t.Fatalf("Run %d failed: %v", i, err)
 		}
-		s := ""
+		parts := make([]string, 0, resp.RowCount)
 		for _, row := range resp.Rows {
 			nid, _ := row.Get(0)
 			cid, _ := row.Get(1)
-			s += fmt.Sprintf("%v:%v,", nid, cid)
+			parts = append(parts, fmt.Sprintf("%v:%v", nid, cid))
 		}
+		sort.Strings(parts)
+		s := strings.Join(parts, ",")
 		fixedResults[i] = s
 		t.Logf("seed=42 run %d: %s", i, s)
 	}
 
 	if results[0] != results[1] {
-		t.Logf("BUG CONFIRMED: seed=0 produces different results (magic value = random)")
+		t.Errorf("seed=0 must produce identical communities on the same topology")
 	} else {
 		t.Logf("seed=0 produced same results (may need more runs to confirm)")
 	}
@@ -165,29 +171,67 @@ func TestOpen8_2_DegreeFloatWeightTruncated(t *testing.T) {
 func TestOpen8_3_DegreeWriteNodesWrittenNil(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	graphName, _, cleanup := setupOpen8Graph(t, ctx)
+	graph, ids, cleanup := setupOpen8Graph(t, ctx)
 	defer cleanup()
-	qc := &gqldb.QueryConfig{GraphName: graphName}
-
-	resp, err := noAuthClient.Gql(ctx, `CALL algo.degree.write({}, {db: {property: 'deg_v'}}) YIELD task_id, nodesWritten, computeTimeMs, writeTimeMs`, qc)
+	cfg := &gqldb.QueryConfig{GraphName: graph}
+	r, err := noAuthClient.Gql(ctx, "CALL algo.degree.write({direction:'both'},{db:{property:'deg_v'}}) YIELD task_id,status", cfg)
 	if err != nil {
-		t.Fatalf("Failed: %v", err)
+		t.Fatal(err)
 	}
-	o8log(t, resp)
-
-	if resp.RowCount > 0 {
-		nw, _ := resp.Rows[0].Get(1)
-		if nw == nil {
-			t.Log("BUG CONFIRMED: nodesWritten is nil")
-		} else {
-			t.Logf("nodesWritten=%v (fixed or not nil)", nw)
+	if r.RowCount != 1 {
+		t.Fatalf("async response rows=%d", r.RowCount)
+	}
+	value, err := r.GetByName(r.Rows[0], "task_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := fmt.Sprint(value)
+	if id == "" || id == "<nil>" {
+		t.Fatal("missing task id")
+	}
+	defer noAuthClient.DeleteTask(ctx, id, nil)
+	state := ""
+	for i := 0; i < 250; i++ {
+		tasks, e := noAuthClient.ShowTasks(ctx, nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		for _, task := range tasks {
+			if task.TaskId == id {
+				state = task.Status
+			}
+		}
+		if state == "completed" {
+			break
+		}
+		if state == "failed" || state == "cancelled" {
+			t.Fatalf("task ended %s", state)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if state != "completed" {
+		t.Fatalf("task did not complete: %s", state)
+	}
+	r, err = noAuthClient.Gql(ctx, "MATCH(n:N) RETURN n._id,n.deg_v", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.RowCount != 3 {
+		t.Fatal("wrong stored node count")
+	}
+	got := map[string]string{}
+	for _, row := range r.Rows {
+		n, _ := row.Get(0)
+		v, _ := row.Get(1)
+		got[fmt.Sprint(n)] = fmt.Sprint(v)
+	}
+	want := []string{"3", "2", "3"}
+	for i, n := range ids {
+		if got[n] != want[i] {
+			t.Fatalf("node %s: expected %s stored %s", n, want[i], got[n])
 		}
 	}
 }
-
-// =============================================================================
-// #4: degree weightScores doesn't follow direction
-// =============================================================================
 
 func TestOpen8_4_DegreeWeightScoresDirection(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -261,29 +305,67 @@ func TestOpen8_5_BetweennessDirectionNotWorking(t *testing.T) {
 func TestOpen8_6_BetweennessWriteNodesWrittenNil(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	graphName, _, cleanup := setupOpen8Graph(t, ctx)
+	graph, ids, cleanup := setupOpen8Graph(t, ctx)
 	defer cleanup()
-	qc := &gqldb.QueryConfig{GraphName: graphName}
-
-	resp, err := noAuthClient.Gql(ctx, `CALL algo.betweenness.write({}, {db: {property: 'btw_v'}}) YIELD task_id, nodesWritten`, qc)
+	cfg := &gqldb.QueryConfig{GraphName: graph}
+	r, err := noAuthClient.Gql(ctx, "CALL algo.betweenness.write({direction:'both'},{db:{property:'btw_v'}}) YIELD task_id,status", cfg)
 	if err != nil {
-		t.Fatalf("Failed: %v", err)
+		t.Fatal(err)
 	}
-	o8log(t, resp)
-
-	if resp.RowCount > 0 {
-		nw, _ := resp.Rows[0].Get(1)
-		if nw == nil {
-			t.Log("BUG CONFIRMED: nodesWritten is nil")
-		} else {
-			t.Logf("nodesWritten=%v", nw)
+	if r.RowCount != 1 {
+		t.Fatalf("async response rows=%d", r.RowCount)
+	}
+	value, err := r.GetByName(r.Rows[0], "task_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := fmt.Sprint(value)
+	if id == "" || id == "<nil>" {
+		t.Fatal("missing task id")
+	}
+	defer noAuthClient.DeleteTask(ctx, id, nil)
+	state := ""
+	for i := 0; i < 250; i++ {
+		tasks, e := noAuthClient.ShowTasks(ctx, nil)
+		if e != nil {
+			t.Fatal(e)
+		}
+		for _, task := range tasks {
+			if task.TaskId == id {
+				state = task.Status
+			}
+		}
+		if state == "completed" {
+			break
+		}
+		if state == "failed" || state == "cancelled" {
+			t.Fatalf("task ended %s", state)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if state != "completed" {
+		t.Fatalf("task did not complete: %s", state)
+	}
+	r, err = noAuthClient.Gql(ctx, "MATCH(n:N) RETURN n._id,n.btw_v", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.RowCount != 3 {
+		t.Fatal("wrong stored node count")
+	}
+	got := map[string]string{}
+	for _, row := range r.Rows {
+		n, _ := row.Get(0)
+		v, _ := row.Get(1)
+		got[fmt.Sprint(n)] = fmt.Sprint(v)
+	}
+	want := []string{"0", "0", "0"}
+	for i, n := range ids {
+		if got[n] != want[i] {
+			t.Fatalf("node %s: expected %s stored %s", n, want[i], got[n])
 		}
 	}
 }
-
-// =============================================================================
-// #7: betweenness missing weight parameter
-// =============================================================================
 
 func TestOpen8_7_BetweennessMissingWeight(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -312,18 +394,20 @@ func TestOpen8_8_BetweennessSamplingSizeZero(t *testing.T) {
 	qc := &gqldb.QueryConfig{GraphName: graphName}
 
 	// samplingSize=0 should mean "sample 0 nodes" but actually means "all nodes"
-	t.Run("samplingSize_0_means_all", func(t *testing.T) {
-		resp, err := noAuthClient.Gql(ctx, `CALL algo.betweenness({samplingSize: 0}) YIELD nodeId, score`, qc)
+	t.Run("sampling_zero_rejected_minus_one_all", func(t *testing.T) {
+		_, err := noAuthClient.Gql(ctx, "CALL algo.betweenness({samplingSize:0}) YIELD nodeId,score", qc)
+		if err == nil || !strings.Contains(err.Error(), "samplingSize must be -1 (all) or positive") {
+			t.Fatalf("sampling rejection: %v", err)
+		}
+		resp, err := noAuthClient.Gql(ctx, "CALL algo.betweenness({samplingSize:-1}) YIELD nodeId,score", qc)
 		if err != nil {
-			t.Fatalf("Failed: %v", err)
+			t.Fatal(err)
 		}
-		if resp.RowCount == 3 {
-			t.Log("BUG CONFIRMED: samplingSize=0 returns all nodes (magic value)")
+		if resp.RowCount != 3 {
+			t.Fatalf("expected all 3 nodes, got %d", resp.RowCount)
 		}
-		o8log(t, resp)
 	})
 
-	// samplingSize=1 should sample 1 node as source
 	t.Run("samplingSize_1", func(t *testing.T) {
 		resp, err := noAuthClient.Gql(ctx, `CALL algo.betweenness({samplingSize: 1}) YIELD nodeId, score`, qc)
 		if err != nil {

@@ -140,18 +140,34 @@ func TestBridgesBasic(t *testing.T) {
 	defer cleanup()
 	qc := &gqldb.QueryConfig{GraphName: graphName}
 
-	resp, err := noAuthClient.Gql(ctx, `CALL algo.bridges() YIELD fromNodeId, toNodeId`, qc)
+	resp, err := noAuthClient.Gql(ctx, `CALL algo.bridges() YIELD sourceId, targetId, isBridge`, qc)
 	if err != nil {
-		// Try alternative YIELD columns
-		resp, err = noAuthClient.Gql(ctx, `CALL algo.bridges() YIELD edgeId`, qc)
-		if err != nil {
-			// Try bare
-			resp, err = noAuthClient.Gql(ctx, `CALL algo.bridges() YIELD nodeId`, qc)
-			if err != nil {
-				t.Fatalf("Failed all YIELD variants: %v", err)
-			}
-		}
+		t.Fatal(err)
 	}
+	pair := func(a, b string) string {
+		if a > b {
+			a, b = b, a
+		}
+		return a + "|" + b
+	}
+	want := map[string]bool{pair(ids[2], ids[3]): true, pair(ids[5], ids[6]): true}
+	if resp.RowCount != int64(len(want)) {
+		t.Fatalf("expected %d bridges, got %d", len(want), resp.RowCount)
+	}
+	for _, row := range resp.Rows {
+		a, _ := row.Get(0)
+		b, _ := row.Get(1)
+		flag, _ := row.Get(2)
+		key := pair(fmt.Sprint(a), fmt.Sprint(b))
+		if !want[key] || flag != true {
+			t.Fatalf("unexpected/duplicate bridge %s flag=%v", key, flag)
+		}
+		delete(want, key)
+	}
+	if len(want) != 0 {
+		t.Fatal("missing expected bridge")
+	}
+
 	brLog(t, resp)
 
 	// Bridges should be: C-D and F-G
@@ -264,16 +280,34 @@ func TestBridgesLinear(t *testing.T) {
 	time.Sleep(1 * time.Second)
 
 	qc := &gqldb.QueryConfig{GraphName: graphName}
-	resp, err := noAuthClient.Gql(ctx, `CALL algo.bridges() YIELD fromNodeId, toNodeId`, qc)
+	resp, err := noAuthClient.Gql(ctx, `CALL algo.bridges() YIELD sourceId, targetId, isBridge`, qc)
 	if err != nil {
-		resp, err = noAuthClient.Gql(ctx, `CALL algo.bridges() YIELD edgeId`, qc)
-		if err != nil {
-			resp, err = noAuthClient.Gql(ctx, `CALL algo.bridges() YIELD nodeId`, qc)
-			if err != nil {
-				t.Fatalf("Failed: %v", err)
-			}
-		}
+		t.Fatal(err)
 	}
+	pair := func(a, b string) string {
+		if a > b {
+			a, b = b, a
+		}
+		return a + "|" + b
+	}
+	want := map[string]bool{pair(ids[0], ids[1]): true, pair(ids[1], ids[2]): true, pair(ids[2], ids[3]): true}
+	if resp.RowCount != int64(len(want)) {
+		t.Fatalf("expected %d bridges, got %d", len(want), resp.RowCount)
+	}
+	for _, row := range resp.Rows {
+		a, _ := row.Get(0)
+		b, _ := row.Get(1)
+		flag, _ := row.Get(2)
+		key := pair(fmt.Sprint(a), fmt.Sprint(b))
+		if !want[key] || flag != true {
+			t.Fatalf("unexpected/duplicate bridge %s flag=%v", key, flag)
+		}
+		delete(want, key)
+	}
+	if len(want) != 0 {
+		t.Fatal("missing expected bridge")
+	}
+
 	t.Logf("Linear A-B-C-D (all edges are bridges, expect 3): %d rows", resp.RowCount)
 	brLog(t, resp)
 }

@@ -107,13 +107,17 @@ type InsertNodesResult struct {
 	NodeIDs      []string
 	NodesCreated int64
 	Message      string
+	Warnings     []string
 }
 
 // InsertEdgesResult represents the result of inserting edges.
 type InsertEdgesResult struct {
 	Success      bool
+	EdgeIDs      []string
 	EdgesCreated int64
 	Message      string
+	SkippedCount int64
+	Warnings     []string
 }
 
 // InsertNodesConfig represents configuration for inserting nodes.
@@ -186,6 +190,7 @@ func (s *DataService) InsertNodes(ctx context.Context, graphName string, nodes [
 		NodeIDs:      resp.NodeIds,
 		NodesCreated: resp.NodeCount,
 		Message:      resp.Message,
+		Warnings:     append([]string(nil), resp.GetWarnings()...),
 	}, nil
 }
 
@@ -244,8 +249,11 @@ func (s *DataService) InsertEdges(ctx context.Context, graphName string, edges [
 	s.ctx.UpdateActivity()
 	return &InsertEdgesResult{
 		Success:      resp.Success,
+		EdgeIDs:      resp.EdgeIds,
 		EdgesCreated: resp.EdgeCount,
 		Message:      resp.Message,
+		SkippedCount: resp.SkippedCount,
+		Warnings:     append([]string(nil), resp.GetWarnings()...),
 	}, nil
 }
 
@@ -333,7 +341,18 @@ func incompleteUTF8Tail(data []byte) int {
 }
 
 func (s *DataService) Export(ctx context.Context, config *ExportConfig, callback func(*ExportChunk) error) error {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	if config == nil {
+		config = &ExportConfig{}
+	}
+	if config.GraphName == "" {
+		return fmt.Errorf("graph name is required")
+	}
+	if callback == nil {
+		return fmt.Errorf("callback must not be nil")
+	}
+
+	streamCtx, cancel := context.WithCancel(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
 
 	req := &pb.ExportRequest{
 		GraphName:       config.GraphName,
@@ -345,7 +364,7 @@ func (s *DataService) Export(ctx context.Context, config *ExportConfig, callback
 		IncludeMetadata: config.IncludeMetadata,
 	}
 
-	stream, err := s.ctx.DataClient.Export(ctx, req)
+	stream, err := s.ctx.DataClient.Export(streamCtx, req)
 	if err != nil {
 		return err
 	}
@@ -403,6 +422,9 @@ func (s *DataService) Export(ctx context.Context, config *ExportConfig, callback
 		}
 
 		if resp.IsFinal {
+			// Drain the trailing EOF so gRPC closes the stream cleanly and
+			// fires OnFinish synchronously before defer cancel() runs.
+			_, _ = stream.Recv()
 			break
 		}
 	}

@@ -51,11 +51,14 @@ type IndexInfo struct {
 	Label        string
 	Property     string
 	PrefixLength *int
-	Status       string
-	Progress     string
-	IndexedCount int64
-	TotalCount   int64
-	Error        string
+	// PrefixLengths holds the raw prefix_length representation when present
+	// (including composite strings such as "10, -"). Empty when NULL/absent.
+	PrefixLengths string
+	Status        string
+	Progress      string
+	IndexedCount  int64
+	TotalCount    int64
+	Error         string
 }
 
 // FulltextInfo represents a fulltext index from SHOW FULLTEXT.
@@ -135,8 +138,10 @@ type InsertResponse struct {
 // AlgoInfo represents an algorithm from SHOW ALGOS.
 type AlgoInfo struct {
 	Name        string
+	Category    string
 	Description string
 	Version     string
+	Modes       []string
 	Parameters  string
 }
 
@@ -154,23 +159,32 @@ type AiStage struct {
 	Data         interface{} // stage-specific payload (typically map[string]interface{})
 }
 
-// ParsePropertyTypeString converts a GQL type name string (e.g. "INTEGER", "STRING")
-// to a PropertyType. Returns PropertyTypeString for unrecognized types.
+// ParsePropertyTypeString converts a GQL type name string (e.g. "INTEGER",
+// "STRING", "DECIMAL(10,2)", "VECTOR(128)", "LIST<INT64>") to a PropertyType.
+// Returns PropertyTypeString for unrecognized types.
 func ParsePropertyTypeString(s string) PropertyType {
-	switch strings.ToUpper(strings.TrimSpace(s)) {
+	norm := strings.ToUpper(strings.TrimSpace(s))
+	// Strip type parameters such as DECIMAL(10,2), VECTOR(128), LIST<INT64>, MAP<STRING, INT64>.
+	if idx := strings.IndexAny(norm, "(<"); idx >= 0 {
+		norm = strings.TrimSpace(norm[:idx])
+	}
+	// Strip trailing constraints if a caller passed a full type+constraint phrase.
+	norm = stripTypeConstraints(norm)
+	norm = strings.Join(strings.Fields(norm), "_")
+	switch norm {
 	case "INT32":
 		return PropertyTypeInt32
 	case "UINT32":
 		return PropertyTypeUint32
-	case "INT64", "INTEGER":
+	case "INT64", "INTEGER", "INT":
 		return PropertyTypeInt64
 	case "UINT64":
 		return PropertyTypeUint64
-	case "FLOAT":
+	case "FLOAT", "FLOAT32":
 		return PropertyTypeFloat
-	case "DOUBLE":
+	case "DOUBLE", "FLOAT64":
 		return PropertyTypeDouble
-	case "STRING":
+	case "STRING", "VARCHAR":
 		return PropertyTypeString
 	case "DATETIME":
 		return PropertyTypeDatetime
@@ -178,7 +192,7 @@ func ParsePropertyTypeString(s string) PropertyType {
 		return PropertyTypeTimestamp
 	case "TEXT":
 		return PropertyTypeText
-	case "BLOB":
+	case "BLOB", "BYTES":
 		return PropertyTypeBlob
 	case "POINT":
 		return PropertyTypePoint
@@ -215,6 +229,23 @@ func ParsePropertyTypeString(s string) PropertyType {
 	default:
 		return PropertyTypeString
 	}
+}
+
+// stripTypeConstraints removes trailing DDL constraint keywords (NOT NULL,
+// NULL, UNIQUE, DEFAULT ..., PRIMARY KEY) from an uppercase type clause.
+func stripTypeConstraints(upper string) string {
+	fields := strings.Fields(upper)
+	for i, f := range fields {
+		switch f {
+		case "NOT", "UNIQUE", "DEFAULT", "PRIMARY", "CHECK":
+			return strings.Join(fields[:i], " ")
+		case "NULL":
+			if i > 0 {
+				return strings.Join(fields[:i], " ")
+			}
+		}
+	}
+	return upper
 }
 
 // PropertyTypeToGQL converts a PropertyType to its GQL type name string.
@@ -277,28 +308,130 @@ func PropertyTypeToGQL(pt PropertyType) string {
 	}
 }
 
+// splitTopLevelCommas splits s on commas that are not nested inside (...),
+// <...>, [...], single quotes, or backticks.
+func splitTopLevelCommas(s string) []string {
+	var parts []string
+	parenDepth := 0
+	angleDepth := 0
+	bracketDepth := 0
+	var quote byte
+	escaped := false
+	start := 0
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"', '`':
+			quote = c
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth > 0 {
+				parenDepth--
+			}
+		case '<':
+			angleDepth++
+		case '>':
+			if angleDepth > 0 {
+				angleDepth--
+			}
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+		case ',':
+			if parenDepth == 0 && angleDepth == 0 && bracketDepth == 0 {
+				parts = append(parts, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts
+}
+
+// splitPropertyNameAndType separates the leading property name (bare or
+// backtick-quoted) from the remaining type+constraints expression.
+func splitPropertyNameAndType(part string) (name, rest string, ok bool) {
+	part = strings.TrimSpace(part)
+	if part == "" {
+		return "", "", false
+	}
+	if part[0] == '`' {
+		// Find matching unescaped closing backtick.
+		var sb strings.Builder
+		escaped := false
+		for i := 1; i < len(part); i++ {
+			c := part[i]
+			if escaped {
+				sb.WriteByte(c)
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == '`' {
+				rest = strings.TrimSpace(part[i+1:])
+				if rest == "" {
+					return "", "", false
+				}
+				return sb.String(), rest, true
+			}
+			sb.WriteByte(c)
+		}
+		return "", "", false
+	}
+	// Bare identifier: split on first whitespace.
+	idx := strings.IndexAny(part, " \t\r\n")
+	if idx < 0 {
+		return "", "", false
+	}
+	name = part[:idx]
+	rest = strings.TrimSpace(part[idx+1:])
+	if name == "" || rest == "" {
+		return "", "", false
+	}
+	return name, rest, true
+}
+
 // ParsePropertyString parses a comma-separated property definition string like
-// "age INTEGER, name STRING" into a slice of PropertyDef.
+// "age INTEGER, name STRING, price DECIMAL(10,2) NOT NULL, vec VECTOR(128)"
+// into a slice of PropertyDef.
 func ParsePropertyString(s string) []PropertyDef {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return nil
 	}
 
-	parts := strings.Split(s, ",")
+	parts := splitTopLevelCommas(s)
 	result := make([]PropertyDef, 0, len(parts))
 	for _, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		tokens := strings.Fields(part)
-		if len(tokens) < 2 {
+		name, typeExpr, ok := splitPropertyNameAndType(part)
+		if !ok {
 			continue
 		}
 		result = append(result, PropertyDef{
-			Name: tokens[0],
-			Type: ParsePropertyTypeString(tokens[1]),
+			Name: name,
+			Type: ParsePropertyTypeString(typeExpr),
 		})
 	}
 	return result

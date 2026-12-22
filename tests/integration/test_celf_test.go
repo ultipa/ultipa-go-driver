@@ -192,13 +192,18 @@ func TestCELFSeedSetSize(t *testing.T) {
 		if resp.RowCount != 3 {
 			t.Errorf("Expected 3 seeds, got %d", resp.RowCount)
 		}
-		// Ranks should be 1,2,3
-		for i, row := range resp.Rows {
-			r, _ := row.Get(2)
-			expectedRank := int64(i + 1)
-			if rank, ok := r.(int64); ok && rank != expectedRank {
-				t.Errorf("Row %d: expected rank %d, got %d", i, expectedRank, rank)
+		// Output order is by spread, whereas rank is the seed-selection order.
+		seen := map[int64]bool{}
+		for _, row := range resp.Rows {
+			v, _ := row.Get(2)
+			rank, ok := v.(int64)
+			if !ok || rank < 1 || rank > 3 || seen[rank] {
+				t.Fatalf("invalid/duplicate rank %v", v)
 			}
+			seen[rank] = true
+		}
+		if len(seen) != 3 {
+			t.Fatal("missing seed rank")
 		}
 	})
 
@@ -328,14 +333,15 @@ func TestCELFProbability(t *testing.T) {
 			t.Logf("probability=0 error: %v", err)
 			return
 		}
-		t.Log("probability=0 (no activation, spread=1 for each seed):")
+		t.Log("probability=0 (no activation, cumulative spread equals seed rank):")
 		celfLog(t, resp)
-		// With p=0, each seed can only influence itself, spread should be 1
+		// With p=0, each selected seed adds exactly one node to cumulative spread.
 		for _, row := range resp.Rows {
 			sp, _ := row.Get(1)
 			spread := sp.(float64)
-			if spread != 1.0 {
-				t.Errorf("With probability=0, spread should be 1.0, got %v", spread)
+			rank, _ := row.Get(2)
+			if spread != float64(rank.(int64)) {
+				t.Errorf("With probability=0, cumulative spread must equal rank %v, got %v", rank, spread)
 			}
 		}
 	})
@@ -470,20 +476,33 @@ func TestCELFSpreadMonotonicity(t *testing.T) {
 	defer cleanup()
 	qc := &gqldb.QueryConfig{GraphName: graphName}
 
-	// With more seeds, total spread should not decrease (submodularity)
+	// With probability zero, cumulative spread is exactly the number of seeds.
 	spreads := make(map[int]float64)
 	for _, k := range []int{1, 3, 5} {
-		q := fmt.Sprintf(`CALL algo.celf({seedSetSize: %d, monteCarloRuns: 500, probability: 0.5}) YIELD nodeId, spread, rank`, k)
+		q := fmt.Sprintf(`CALL algo.celf({seedSetSize: %d, monteCarloRuns: 500, probability: 0}) YIELD nodeId, spread, rank`, k)
 		resp, err := noAuthClient.Gql(ctx, q, qc)
 		if err != nil {
 			t.Fatalf("seedSetSize=%d failed: %v", k, err)
 		}
-		// Total spread is the spread of the last seed (cumulative)
+		// Read the last selected seed by rank; output rows are sorted by spread.
 		if resp.RowCount > 0 {
-			lastRow := resp.Rows[resp.RowCount-1]
-			sp, _ := lastRow.Get(1)
-			spreads[k] = sp.(float64)
-			t.Logf("seedSetSize=%d: last spread=%v", k, sp)
+			if resp.RowCount != int64(k) {
+				t.Fatalf("expected %d seeds, got %d", k, resp.RowCount)
+			}
+			for _, row := range resp.Rows {
+				sp, _ := row.Get(1)
+				rv, _ := row.Get(2)
+				rank := rv.(int64)
+				if sp.(float64) != float64(rank) {
+					t.Fatalf("probability-zero spread %v != rank %d", sp, rank)
+				}
+				if rank == int64(k) {
+					spreads[k] = sp.(float64)
+				}
+			}
+			if spreads[k] != float64(k) {
+				t.Fatalf("missing final cumulative spread for k=%d: %v", k, spreads[k])
+			}
 		}
 	}
 
@@ -494,6 +513,37 @@ func TestCELFSpreadMonotonicity(t *testing.T) {
 	if spreads[3] > spreads[5] {
 		t.Errorf("Monotonicity violated: spread(k=3)=%v > spread(k=5)=%v", spreads[3], spreads[5])
 	}
+	// At probability one, every reachable node activates. The fixture has
+	// components of sizes 6 (hub), 3 (chain), and 1 (isolated). Greedy selection
+	// therefore gives cumulative spread 6, 9, 10, 10, 10, independent of RNG.
+	// This positive propagation control prevents a no-traversal implementation
+	// from passing only the probability-zero assertions above.
+	for _, k := range []int{1, 3, 5} {
+		q := fmt.Sprintf("CALL algo.celf({seedSetSize:%d,monteCarloRuns:2,probability:1.0}) YIELD nodeId,spread,rank", k)
+		resp, err := noAuthClient.Gql(ctx, q, qc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.RowCount != int64(k) {
+			t.Fatalf("p=1: want %d seeds, got %d", k, resp.RowCount)
+		}
+		want := []float64{6, 9, 10, 10, 10}
+		seen := map[int64]bool{}
+		for _, row := range resp.Rows {
+			rv, _ := row.Get(2)
+			rank, ok := rv.(int64)
+			if !ok || rank < 1 || rank > int64(k) || seen[rank] {
+				t.Fatalf("p=1 invalid/duplicate rank %v", rv)
+			}
+			seen[rank] = true
+			sp, _ := row.Get(1)
+			score, ok := sp.(float64)
+			if !ok || score != want[rank-1] {
+				t.Fatalf("p=1 rank %d: expected spread %v, got %v", rank, want[rank-1], sp)
+			}
+		}
+	}
+
 }
 
 // =============================================================================

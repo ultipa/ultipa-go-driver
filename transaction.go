@@ -140,6 +140,42 @@ func (m *TransactionManager) PartlyCommit(txID uint64) error {
 	return nil
 }
 
+// BeginNew records a transaction the server has just begun, unless its number
+// names one this client still has open or has marked lost (MarkSignInLost):
+// then it records nothing and returns nil. Each server numbers its own
+// transactions, so a server after a restart can hand out a lost
+// transaction's number; recorded, the new transaction's calls would be
+// refused as lost (or would replace the open one's record). The lost record
+// is kept: a late call of the lost transaction must never reach a new one.
+func (m *TransactionManager) BeginNew(txID, sessionID uint64, graphName string, readOnly bool, timeout time.Duration) *Transaction {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, open := m.transactions[txID]; open {
+		return nil
+	}
+	if _, lost := m.lost[txID]; lost {
+		return nil
+	}
+	tx := &Transaction{
+		ID:        txID,
+		SessionID: sessionID,
+		GraphName: graphName,
+		ReadOnly:  readOnly,
+		CreatedAt: time.Now(),
+		Timeout:   timeout,
+	}
+	m.transactions[txID] = tx
+	return tx
+}
+
+// TakenCount is how many transaction numbers this client holds: open or
+// marked lost.
+func (m *TransactionManager) TakenCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.transactions) + len(m.lost)
+}
+
 // MarkSignInLost marks a transaction whose sign-in expired: the server refuses
 // it from a new sign-in, and nothing of it was committed. Later calls naming
 // it are refused by the driver (IsSignInLost).

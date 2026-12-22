@@ -110,7 +110,7 @@ func TestEdgeIdEmitter_EdgeIdViaGql(t *testing.T) {
 	if id != "tx-GQL-1" {
 		t.Errorf("expected _id='tx-GQL-1', got %q", id)
 	}
-	if since != 2024 {
+	if toInt64(t, since) != 2024 {
 		t.Errorf("expected since=2024, got %d", since)
 	}
 }
@@ -149,7 +149,7 @@ func TestEdgeIdEmitter_EdgeIdViaGrpc(t *testing.T) {
 	}
 	id, _ := r.Rows[0].Values[0].ToGo()
 	since, _ := r.Rows[0].Values[1].ToGo()
-	if id != "tx-GRPC-1" || since != 2025 {
+	if id != "tx-GRPC-1" || toInt64(t, since) != 2025 {
 		t.Errorf("expected ('tx-GRPC-1', 2025); got (%q, %d)", id, since)
 	}
 }
@@ -192,7 +192,7 @@ func TestEdgeIdEmitter_UpsertOnDuplicateId(t *testing.T) {
 		t.Fatalf("count failed: %v", err)
 	}
 	c, _ := count.Rows[0].Values[0].ToGo()
-	if c != 1 {
+	if toInt64(t, c) != 1 {
 		t.Errorf("UPSERT on duplicate _id must update, not append; count=%d", c)
 	}
 
@@ -204,7 +204,7 @@ func TestEdgeIdEmitter_UpsertOnDuplicateId(t *testing.T) {
 	}
 	since, _ := props.Rows[0].Values[0].ToGo()
 	weight, _ := props.Rows[0].Values[1].ToGo()
-	if since != 2030 || weight != 99 {
+	if toInt64(t, since) != 2030 || toInt64(t, weight) != 99 {
 		t.Errorf("expected (2030, 99); got (%d, %d)", since, weight)
 	}
 }

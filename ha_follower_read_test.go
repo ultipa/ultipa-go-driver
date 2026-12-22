@@ -34,6 +34,10 @@ type frNode struct {
 	leaderErrSent atomic.Bool
 	// followerErr, when set, is a follower's answer to every Gql.
 	followerErr error
+	// hold, when set, keeps a follower's Gql until it is closed; holding is
+	// told when one waits.
+	hold    chan struct{}
+	holding chan struct{}
 }
 
 func (f *frNode) Login(ctx context.Context, req *pb.LoginRequest) (*pb.LoginResponse, error) {
@@ -47,6 +51,10 @@ func (f *frNode) Gql(ctx context.Context, req *pb.GqlRequest) (*pb.GqlResponse, 
 	}
 	if !f.isLeader && f.followerErr != nil {
 		return nil, f.followerErr
+	}
+	if !f.isLeader && f.hold != nil {
+		f.holding <- struct{}{}
+		<-f.hold
 	}
 	if f.isLeader && f.leaderErr != nil && !(f.leaderErrOnce && f.leaderErrSent.Swap(true)) {
 		return nil, f.leaderErr

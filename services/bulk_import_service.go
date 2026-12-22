@@ -20,6 +20,10 @@ const CapabilitiesHeader = "x-gqldb-capabilities"
 // until the state is final may ask for it.
 const CapabilityBulkProgress = "bulk-progress"
 
+// CapabilityWideCounts advertises that the client decodes 4-byte uint32 LE
+// composite counts and string lengths when the server sets GqlResponse.wide_counts.
+const CapabilityWideCounts = "wide-counts"
+
 // withCapabilities adds the capabilities named to ctx's outgoing metadata.
 func withCapabilities(ctx context.Context, capabilities []string) context.Context {
 	if len(capabilities) == 0 {
@@ -53,6 +57,8 @@ func NewBulkImportService(ctx *ServiceContext) *BulkImportService {
 type BulkImportOptions struct {
 	EstimatedNodes  int64
 	EstimatedEdges  int64
+	MemtableSize    int64
+	MaxMemtables    int32
 	BatchSize       int
 	ParallelWorkers int
 	SkipInvalidData bool
@@ -66,6 +72,7 @@ type BulkImportSession struct {
 	Message   string
 	Status    string
 	CreatedAt int64
+	Warnings  []string
 }
 
 // CheckpointResult represents checkpoint result.
@@ -90,6 +97,7 @@ type EndBulkImportResult struct {
 	InProgress    bool
 	Progress      int64
 	ProgressTotal int64
+	Warnings      []string
 }
 
 // AbortBulkImportResult represents an abort bulk import answer.
@@ -103,11 +111,13 @@ type AbortBulkImportResult struct {
 	NodesRemoved  int64
 	EdgesRemoved  int64
 	DurationMs    int64
+	Warnings      []string
 }
 
 // StartBulkImport starts a bulk import session.
 func (s *BulkImportService) StartBulkImport(ctx context.Context, graphName string, opts *BulkImportOptions) (*BulkImportSession, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
 
 	req := &pb.StartBulkImportRequest{
 		GraphName: graphName,
@@ -115,10 +125,12 @@ func (s *BulkImportService) StartBulkImport(ctx context.Context, graphName strin
 
 	if opts != nil {
 		req.EstimatedNodes = opts.EstimatedNodes
+		req.MemtableSize = opts.MemtableSize
+		req.MaxMemtables = opts.MaxMemtables
 		req.EstimatedEdges = opts.EstimatedEdges
 	}
 
-	resp, err := s.ctx.BulkImportClient.StartBulkImport(ctx, req)
+	resp, err := s.ctx.BulkImportClient.StartBulkImport(rpcCtx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -150,6 +162,7 @@ func (s *BulkImportService) StartBulkImport(ctx context.Context, graphName strin
 		Message:   resp.Message,
 		Status:    status,
 		CreatedAt: 0,
+		Warnings:  append([]string(nil), resp.GetWarnings()...),
 	}, nil
 }
 
@@ -185,6 +198,7 @@ func (s *BulkImportService) EndBulkImport(ctx context.Context, sessionID string,
 		InProgress:    resp.InProgress,
 		Progress:      resp.Progress,
 		ProgressTotal: resp.ProgressTotal,
+		Warnings:      append([]string(nil), resp.GetWarnings()...),
 	}, nil
 }
 
@@ -220,6 +234,7 @@ func (s *BulkImportService) AbortBulkImportWithResult(ctx context.Context, sessi
 		NodesRemoved:  resp.NodesRemoved,
 		EdgesRemoved:  resp.EdgesRemoved,
 		DurationMs:    resp.TimeCostNs / 1_000_000,
+		Warnings:      append([]string(nil), resp.GetWarnings()...),
 	}, nil
 }
 
@@ -240,13 +255,14 @@ type BulkImportStatus struct {
 
 // GetBulkImportStatus retrieves the status of a bulk import session.
 func (s *BulkImportService) GetBulkImportStatus(ctx context.Context, sessionID string) (*BulkImportStatus, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
 
 	req := &pb.GetBulkImportStatusRequest{
 		SessionId: sessionID,
 	}
 
-	resp, err := s.ctx.BulkImportClient.GetBulkImportStatus(ctx, req)
+	resp, err := s.ctx.BulkImportClient.GetBulkImportStatus(rpcCtx, req)
 	if err != nil {
 		return nil, err
 	}

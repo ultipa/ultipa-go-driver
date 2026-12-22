@@ -2,12 +2,15 @@ package services
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
 	pb "github.com/ultipa/ultipa-go-driver/v6/proto"
+	"google.golang.org/grpc"
 )
 
 // loaderChunkSize is the upload chunk size for the client-streaming Load* RPCs.
@@ -81,6 +84,7 @@ type LoadCsvResult struct {
 	TimeCostNs    int64
 	DiskCostNs    int64
 	ComputeCostNs int64
+	Warnings      []string
 }
 
 // LoadPrefixResult is the typed outcome of registering prefixes.
@@ -89,6 +93,7 @@ type LoadPrefixResult struct {
 	Updated    int64
 	Prefixes   map[string]string
 	TimeCostNs int64
+	Warnings   []string
 }
 
 // LoaderCapabilities reports supported formats and limits.
@@ -161,19 +166,25 @@ type LoadPrefixOptions struct {
 
 // LoadOntology streams an ontology document from r and loads it into the graph.
 func (s *LoaderService) LoadOntology(ctx context.Context, r io.Reader, opts LoadOntologyOptions) (*LoadOntologyResult, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
-	stream, err := s.ctx.LoaderClient.LoadOntology(ctx)
+	if r == nil {
+		return nil, fmt.Errorf("reader must not be nil")
+	}
+	streamCtx, cancel := context.WithCancel(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
+
+	stream, err := s.ctx.LoaderClient.LoadOntology(streamCtx)
 	if err != nil {
 		return nil, err
 	}
-	if err := stream.Send(&pb.LoadOntologyRequest{Msg: &pb.LoadOntologyRequest_Header{Header: &pb.LoadOntologyHeader{
-		GraphName: opts.GraphName, Format: opts.Format, BaseIri: opts.BaseIRI,
+	graphName := s.resolveGraphName(opts.GraphName)
+	if err := sendStreamMsg(stream, &pb.LoadOntologyRequest{Msg: &pb.LoadOntologyRequest_Header{Header: &pb.LoadOntologyHeader{
+		GraphName: graphName, Format: opts.Format, BaseIri: opts.BaseIRI,
 		ValidateOnly: opts.ValidateOnly, ContinueOnError: opts.ContinueOnError, ParserVersion: opts.ParserVersion,
 	}}}); err != nil {
 		return nil, err
 	}
 	if err := streamChunks(r, func(b []byte) error {
-		return stream.Send(&pb.LoadOntologyRequest{Msg: &pb.LoadOntologyRequest_Chunk{Chunk: b}})
+		return sendStreamMsg(stream, &pb.LoadOntologyRequest{Msg: &pb.LoadOntologyRequest_Chunk{Chunk: b}})
 	}); err != nil {
 		return nil, err
 	}
@@ -181,6 +192,7 @@ func (s *LoaderService) LoadOntology(ctx context.Context, r io.Reader, opts Load
 	if err != nil {
 		return nil, err
 	}
+	s.touchActivity()
 	return &LoadOntologyResult{
 		IRI: resp.GetIri(), Classes: resp.GetClasses(), ObjectProperties: resp.GetObjectProperties(),
 		DataProperties: resp.GetDataProperties(), PrefixesRegistered: resp.GetPrefixesRegistered(),
@@ -208,13 +220,16 @@ func (s *LoaderService) LoadOntologyFile(ctx context.Context, path string, opts 
 // LoadOntologyFromSource asks the server to load from a server-reachable
 // path/URL (no upload), for parity with the GQL LOAD form.
 func (s *LoaderService) LoadOntologyFromSource(ctx context.Context, source string, opts LoadOntologyOptions) (*LoadOntologyResult, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
-	stream, err := s.ctx.LoaderClient.LoadOntology(ctx)
+	streamCtx, cancel := context.WithCancel(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
+
+	stream, err := s.ctx.LoaderClient.LoadOntology(streamCtx)
 	if err != nil {
 		return nil, err
 	}
-	if err := stream.Send(&pb.LoadOntologyRequest{Msg: &pb.LoadOntologyRequest_Header{Header: &pb.LoadOntologyHeader{
-		GraphName: opts.GraphName, Format: opts.Format, Source: source, BaseIri: opts.BaseIRI,
+	graphName := s.resolveGraphName(opts.GraphName)
+	if err := sendStreamMsg(stream, &pb.LoadOntologyRequest{Msg: &pb.LoadOntologyRequest_Header{Header: &pb.LoadOntologyHeader{
+		GraphName: graphName, Format: opts.Format, Source: source, BaseIri: opts.BaseIRI,
 		ValidateOnly: opts.ValidateOnly, ContinueOnError: opts.ContinueOnError, ParserVersion: opts.ParserVersion,
 	}}}); err != nil {
 		return nil, err
@@ -223,6 +238,7 @@ func (s *LoaderService) LoadOntologyFromSource(ctx context.Context, source strin
 	if err != nil {
 		return nil, err
 	}
+	s.touchActivity()
 	return &LoadOntologyResult{
 		IRI: resp.GetIri(), Classes: resp.GetClasses(), ObjectProperties: resp.GetObjectProperties(),
 		DataProperties: resp.GetDataProperties(), PrefixesRegistered: resp.GetPrefixesRegistered(),
@@ -239,19 +255,25 @@ func (s *LoaderService) LoadOntologyFromSource(ctx context.Context, source strin
 
 // LoadData streams RDF instance data from r and loads it as nodes/edges.
 func (s *LoaderService) LoadData(ctx context.Context, r io.Reader, opts LoadDataOptions) (*LoadDataResult, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
-	stream, err := s.ctx.LoaderClient.LoadData(ctx)
+	if r == nil {
+		return nil, fmt.Errorf("reader must not be nil")
+	}
+	streamCtx, cancel := context.WithCancel(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
+
+	stream, err := s.ctx.LoaderClient.LoadData(streamCtx)
 	if err != nil {
 		return nil, err
 	}
-	if err := stream.Send(&pb.LoadDataRequest{Msg: &pb.LoadDataRequest_Header{Header: &pb.LoadDataHeader{
-		GraphName: opts.GraphName, Format: opts.Format, BaseIri: opts.BaseIRI,
+	graphName := s.resolveGraphName(opts.GraphName)
+	if err := sendStreamMsg(stream, &pb.LoadDataRequest{Msg: &pb.LoadDataRequest_Header{Header: &pb.LoadDataHeader{
+		GraphName: graphName, Format: opts.Format, BaseIri: opts.BaseIRI,
 		ValidateOnly: opts.ValidateOnly, ContinueOnError: opts.ContinueOnError, ParserVersion: opts.ParserVersion,
 	}}}); err != nil {
 		return nil, err
 	}
 	if err := streamChunks(r, func(b []byte) error {
-		return stream.Send(&pb.LoadDataRequest{Msg: &pb.LoadDataRequest_Chunk{Chunk: b}})
+		return sendStreamMsg(stream, &pb.LoadDataRequest{Msg: &pb.LoadDataRequest_Chunk{Chunk: b}})
 	}); err != nil {
 		return nil, err
 	}
@@ -259,6 +281,7 @@ func (s *LoaderService) LoadData(ctx context.Context, r io.Reader, opts LoadData
 	if err != nil {
 		return nil, err
 	}
+	s.touchActivity()
 	return &LoadDataResult{
 		NodesCreated: resp.GetNodesCreated(), EdgesCreated: resp.GetEdgesCreated(),
 		PrefixesRegistered: resp.GetPrefixesRegistered(), Prefixes: resp.GetPrefixes(), Warnings: resp.GetWarnings(),
@@ -283,13 +306,16 @@ func (s *LoaderService) LoadDataFile(ctx context.Context, path string, opts Load
 
 // LoadDataFromSource loads RDF instance data from a server-reachable path/URL.
 func (s *LoaderService) LoadDataFromSource(ctx context.Context, source string, opts LoadDataOptions) (*LoadDataResult, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
-	stream, err := s.ctx.LoaderClient.LoadData(ctx)
+	streamCtx, cancel := context.WithCancel(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
+
+	stream, err := s.ctx.LoaderClient.LoadData(streamCtx)
 	if err != nil {
 		return nil, err
 	}
-	if err := stream.Send(&pb.LoadDataRequest{Msg: &pb.LoadDataRequest_Header{Header: &pb.LoadDataHeader{
-		GraphName: opts.GraphName, Format: opts.Format, Source: source, BaseIri: opts.BaseIRI,
+	graphName := s.resolveGraphName(opts.GraphName)
+	if err := sendStreamMsg(stream, &pb.LoadDataRequest{Msg: &pb.LoadDataRequest_Header{Header: &pb.LoadDataHeader{
+		GraphName: graphName, Format: opts.Format, Source: source, BaseIri: opts.BaseIRI,
 		ValidateOnly: opts.ValidateOnly, ContinueOnError: opts.ContinueOnError, ParserVersion: opts.ParserVersion,
 	}}}); err != nil {
 		return nil, err
@@ -298,6 +324,7 @@ func (s *LoaderService) LoadDataFromSource(ctx context.Context, source string, o
 	if err != nil {
 		return nil, err
 	}
+	s.touchActivity()
 	return &LoadDataResult{
 		NodesCreated: resp.GetNodesCreated(), EdgesCreated: resp.GetEdgesCreated(),
 		PrefixesRegistered: resp.GetPrefixesRegistered(), Prefixes: resp.GetPrefixes(), Warnings: resp.GetWarnings(),
@@ -313,16 +340,22 @@ func (s *LoaderService) LoadDataFromSource(ctx context.Context, source string, o
 
 // LoadCsv streams CSV bytes from r and imports rows as nodes or edges.
 func (s *LoaderService) LoadCsv(ctx context.Context, r io.Reader, opts LoadCsvOptions) (*LoadCsvResult, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
-	stream, err := s.ctx.LoaderClient.LoadCsv(ctx)
+	if r == nil {
+		return nil, fmt.Errorf("reader must not be nil")
+	}
+	streamCtx, cancel := context.WithCancel(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
+
+	stream, err := s.ctx.LoaderClient.LoadCsv(streamCtx)
 	if err != nil {
 		return nil, err
 	}
-	if err := stream.Send(&pb.LoadCsvRequest{Msg: &pb.LoadCsvRequest_Header{Header: csvHeader(opts)}}); err != nil {
+	opts.GraphName = s.resolveGraphName(opts.GraphName)
+	if err := sendStreamMsg(stream, &pb.LoadCsvRequest{Msg: &pb.LoadCsvRequest_Header{Header: csvHeader(opts)}}); err != nil {
 		return nil, err
 	}
 	if err := streamChunks(r, func(b []byte) error {
-		return stream.Send(&pb.LoadCsvRequest{Msg: &pb.LoadCsvRequest_Chunk{Chunk: b}})
+		return sendStreamMsg(stream, &pb.LoadCsvRequest{Msg: &pb.LoadCsvRequest_Chunk{Chunk: b}})
 	}); err != nil {
 		return nil, err
 	}
@@ -330,9 +363,11 @@ func (s *LoaderService) LoadCsv(ctx context.Context, r io.Reader, opts LoadCsvOp
 	if err != nil {
 		return nil, err
 	}
+	s.touchActivity()
 	return &LoadCsvResult{
 		Imported: resp.GetImported(), Skipped: resp.GetSkipped(), IsEdge: resp.GetIsEdge(),
 		TimeCostNs: resp.GetTimeCostNs(), DiskCostNs: resp.GetDiskCostNs(), ComputeCostNs: resp.GetComputeCostNs(),
+		Warnings: append([]string(nil), resp.GetWarnings()...),
 	}, nil
 }
 
@@ -364,26 +399,32 @@ func csvHeader(opts LoadCsvOptions) *pb.LoadCsvHeader {
 
 // LoadPrefix registers namespace prefixes (single, standard set, or bulk-from-URL).
 func (s *LoaderService) LoadPrefix(ctx context.Context, opts LoadPrefixOptions) (*LoadPrefixResult, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
-	resp, err := s.ctx.LoaderClient.LoadPrefix(ctx, &pb.LoadPrefixRequest{
-		GraphName: opts.GraphName, Name: opts.Name, Iri: opts.IRI, AllStandard: opts.AllStandard, Source: opts.Source,
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
+	graphName := s.resolveGraphName(opts.GraphName)
+	resp, err := s.ctx.LoaderClient.LoadPrefix(rpcCtx, &pb.LoadPrefixRequest{
+		GraphName: graphName, Name: opts.Name, Iri: opts.IRI, AllStandard: opts.AllStandard, Source: opts.Source,
 	})
 	if err != nil {
 		return nil, err
 	}
+	s.touchActivity()
 	return &LoadPrefixResult{
 		Registered: resp.GetRegistered(), Updated: resp.GetUpdated(),
 		Prefixes: resp.GetPrefixes(), TimeCostNs: resp.GetTimeCostNs(),
+		Warnings: append([]string(nil), resp.GetWarnings()...),
 	}, nil
 }
 
 // GetLoaderCapabilities reports supported formats and limits.
 func (s *LoaderService) GetLoaderCapabilities(ctx context.Context) (*LoaderCapabilities, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
-	resp, err := s.ctx.LoaderClient.GetLoaderCapabilities(ctx, &pb.GetLoaderCapabilitiesRequest{})
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
+	resp, err := s.ctx.LoaderClient.GetLoaderCapabilities(rpcCtx, &pb.GetLoaderCapabilitiesRequest{})
 	if err != nil {
 		return nil, err
 	}
+	s.touchActivity()
 	return &LoaderCapabilities{
 		OntologyFormats: resp.GetOntologyFormats(), DataFormats: resp.GetDataFormats(),
 		MaxUploadBytes: resp.GetMaxUploadBytes(), RemoteSourceEnabled: resp.GetRemoteSourceEnabled(),
@@ -391,6 +432,40 @@ func (s *LoaderService) GetLoaderCapabilities(ctx context.Context) (*LoaderCapab
 }
 
 // ---- helpers ----
+
+// resolveGraphName falls back to the session's current default graph when name
+// is empty, so no-auth sessions work seamlessly after UseGraph.
+func (s *LoaderService) resolveGraphName(name string) string {
+	if name == "" && s.ctx != nil && s.ctx.GetDefaultGraph != nil {
+		return s.ctx.GetDefaultGraph()
+	}
+	return name
+}
+
+// touchActivity updates the session's last-activity timestamp when configured.
+func (s *LoaderService) touchActivity() {
+	if s.ctx != nil && s.ctx.UpdateActivity != nil {
+		s.ctx.UpdateActivity()
+	}
+}
+
+// sendStreamMsg sends req on a client-streaming RPC. When gRPC-Go returns
+// io.EOF from Send (which happens whenever the server aborts the stream early,
+// e.g. max_upload_bytes, UNAUTHENTICATED, PERMISSION_DENIED, INVALID_ARGUMENT),
+// it calls CloseAndRecv to surface the server's real gRPC status error instead
+// of raw io.EOF.
+func sendStreamMsg[Req, Resp any](stream grpc.ClientStreamingClient[Req, Resp], req *Req) error {
+	err := stream.Send(req)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, io.EOF) {
+		if _, recvErr := stream.CloseAndRecv(); recvErr != nil {
+			return recvErr
+		}
+	}
+	return err
+}
 
 // convertParseErrors maps proto ParseError entries to the public ParseError type.
 func convertParseErrors(in []*pb.ParseError) []ParseError {
@@ -405,6 +480,9 @@ func convertParseErrors(in []*pb.ParseError) []ParseError {
 }
 
 // streamChunks reads r in loaderChunkSize blocks and calls send for each.
+// Reader io.EOF terminates the loop cleanly (returning nil); any error from
+// send (already resolved by sendStreamMsg when the server aborts early) or a
+// non-EOF reader error is returned immediately.
 func streamChunks(r io.Reader, send func([]byte) error) error {
 	buf := make([]byte, loaderChunkSize)
 	for {

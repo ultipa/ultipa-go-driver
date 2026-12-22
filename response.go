@@ -404,6 +404,7 @@ type InsertNodesResult struct {
 	NodeIDs   []string
 	NodeCount int64
 	Message   string
+	Warnings  []string
 }
 
 // InsertEdgesResult represents the result of an insert edges operation.
@@ -413,6 +414,7 @@ type InsertEdgesResult struct {
 	EdgeCount    int64
 	Message      string
 	SkippedCount int64
+	Warnings     []string
 }
 
 // ExportConfig represents configuration for the Export operation.

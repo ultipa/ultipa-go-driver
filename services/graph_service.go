@@ -26,11 +26,13 @@ type GraphInfo struct {
 	NodeCount   int64
 	EdgeCount   int64
 	Description string
+	Warnings    []string
 }
 
 // CreateGraph creates a new graph.
 func (s *GraphService) CreateGraph(ctx context.Context, name string, graphType types.GraphType, description string) (bool, string, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
 
 	req := &pb.CreateGraphRequest{
 		Name:        name,
@@ -38,7 +40,7 @@ func (s *GraphService) CreateGraph(ctx context.Context, name string, graphType t
 		Description: description,
 	}
 
-	resp, err := s.ctx.GraphClient.CreateGraph(ctx, req)
+	resp, err := s.ctx.GraphClient.CreateGraph(rpcCtx, req)
 	if err != nil {
 		return false, "", err
 	}
@@ -48,16 +50,21 @@ func (s *GraphService) CreateGraph(ctx context.Context, name string, graphType t
 
 // DropGraph deletes a graph.
 func (s *GraphService) DropGraph(ctx context.Context, name string, ifExists bool) (bool, string, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
 
 	req := &pb.DropGraphRequest{
 		Name:     name,
 		IfExists: ifExists,
 	}
 
-	resp, err := s.ctx.GraphClient.DropGraph(ctx, req)
+	resp, err := s.ctx.GraphClient.DropGraph(rpcCtx, req)
 	if err != nil {
 		return false, "", err
+	}
+
+	if resp.Success && name != "" && s.ctx.GetDefaultGraph != nil && s.ctx.SetDefaultGraph != nil && name == s.ctx.GetDefaultGraph() {
+		s.ctx.SetDefaultGraph("")
 	}
 
 	return resp.Success, resp.Message, nil
@@ -65,32 +72,51 @@ func (s *GraphService) DropGraph(ctx context.Context, name string, ifExists bool
 
 // UseGraph sets the current graph for the session.
 func (s *GraphService) UseGraph(ctx context.Context, name string) (bool, string, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	res, err := s.UseGraphWithResult(ctx, name)
+	if err != nil {
+		return false, "", err
+	}
+	return res.Success, res.Message, nil
+}
+
+// UseGraphWithResult sets the current graph for the session and returns the
+// full server response including warnings and timing.
+func (s *GraphService) UseGraphWithResult(ctx context.Context, name string) (*types.UseGraphResult, error) {
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
 
 	req := &pb.UseGraphRequest{
 		Name:      name,
 		SessionId: s.ctx.GetSessionID(),
 	}
 
-	resp, err := s.ctx.GraphClient.UseGraph(ctx, req)
+	resp, err := s.ctx.GraphClient.UseGraph(rpcCtx, req)
 	if err != nil {
-		return false, "", err
+		return nil, err
 	}
 
-	if resp.Success {
+	if resp.Success && s.ctx.SetDefaultGraph != nil {
 		s.ctx.SetDefaultGraph(name)
 	}
 
-	return resp.Success, resp.Message, nil
+	return &types.UseGraphResult{
+		Success:       resp.Success,
+		Message:       resp.Message,
+		Warnings:      append([]string(nil), resp.GetWarnings()...),
+		TimeCostNs:    resp.GetTimeCostNs(),
+		DiskCostNs:    resp.GetDiskCostNs(),
+		ComputeCostNs: resp.GetComputeCostNs(),
+	}, nil
 }
 
 // ListGraphs returns all available graphs.
 func (s *GraphService) ListGraphs(ctx context.Context) ([]*GraphInfo, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
 
 	req := &pb.ListGraphsRequest{}
 
-	resp, err := s.ctx.GraphClient.ListGraphs(ctx, req)
+	resp, err := s.ctx.GraphClient.ListGraphs(rpcCtx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -111,13 +137,14 @@ func (s *GraphService) ListGraphs(ctx context.Context) ([]*GraphInfo, error) {
 
 // GetGraphInfo returns information about a specific graph.
 func (s *GraphService) GetGraphInfo(ctx context.Context, name string) (*GraphInfo, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
 
 	req := &pb.GetGraphInfoRequest{
 		Name: name,
 	}
 
-	resp, err := s.ctx.GraphClient.GetGraphInfo(ctx, req)
+	resp, err := s.ctx.GraphClient.GetGraphInfo(rpcCtx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -132,5 +159,6 @@ func (s *GraphService) GetGraphInfo(ctx context.Context, name string) (*GraphInf
 		NodeCount:   resp.Info.NodeCount,
 		EdgeCount:   resp.Info.EdgeCount,
 		Description: resp.Info.Description,
+		Warnings:    append([]string(nil), resp.GetWarnings()...),
 	}, nil
 }

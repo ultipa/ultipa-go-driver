@@ -147,7 +147,7 @@ func TestSimpleQuery(t *testing.T) {
 	}
 
 	// Execute a simple query
-	response, err := client.GQL(ctx, "RETURN 1 AS result", nil)
+	response, err := client.Gql(ctx, "RETURN 1 AS result", nil)
 	if err != nil {
 		t.Fatalf("Query execution failed: %v", err)
 	}
@@ -188,7 +188,7 @@ func TestHealthCheck(t *testing.T) {
 		t.Logf("Login skipped (auth may be disabled): %v", loginErr)
 	}
 
-	status, err := client.HealthCheck(ctx)
+	status, err := client.HealthCheck(ctx, "")
 	if err != nil {
 		t.Fatalf("Health check failed: %v", err)
 	}
@@ -198,7 +198,7 @@ func TestHealthCheck(t *testing.T) {
 
 // TestVersionInfo verifies that the SDK version is accessible.
 func TestVersionInfo(t *testing.T) {
-	version := gqldb.Version()
+	version := gqldb.ClientHeaderValue()
 	if version == "" {
 		t.Error("SDK version should not be empty")
 	}

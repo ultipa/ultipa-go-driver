@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -282,15 +283,17 @@ func TestBTWSamplingSize(t *testing.T) {
 	defer cleanup()
 	qc := &gqldb.QueryConfig{GraphName: graphName}
 
-	t.Run("sampling_0_means_all", func(t *testing.T) {
-		resp, err := noAuthClient.Gql(ctx, `CALL algo.betweenness({samplingSize: 0}) YIELD nodeId, score`, qc)
-		if err != nil {
-			t.Fatalf("Failed: %v", err)
+	t.Run("sampling_zero_rejected_and_minus_one_all", func(t *testing.T) {
+		_, err := noAuthClient.Gql(ctx, "CALL algo.betweenness({samplingSize:0}) YIELD nodeId,score", qc)
+		if err == nil || !strings.Contains(err.Error(), "samplingSize must be -1 (all) or positive") {
+			t.Fatalf("zero sampling rejection: %v", err)
 		}
-		t.Logf("samplingSize=0 (magic value = all): %d rows", resp.RowCount)
-		btwLog(t, resp)
+		resp, err := noAuthClient.Gql(ctx, "CALL algo.betweenness({samplingSize:-1}) YIELD nodeId,score", qc)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if resp.RowCount != 5 {
-			t.Errorf("Expected 5 rows, got %d", resp.RowCount)
+			t.Fatalf("want all five nodes, got %d", resp.RowCount)
 		}
 	})
 

@@ -112,6 +112,11 @@ type ExportedNode = types.ExportedNode
 type ExportedEdge = types.ExportedEdge
 
 // Re-export metadata types
+type GraphHealth = types.GraphHealth
+type HealthCheckResult = types.HealthCheckResult
+type ExplainResult = types.ExplainResult
+type ProfileResult = types.ProfileResult
+type UseGraphResult = types.UseGraphResult
 type GraphInfo = types.GraphInfo
 type TransactionInfo = types.TransactionInfo
 type TransactionRow = types.TransactionRow

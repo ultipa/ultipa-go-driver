@@ -8,12 +8,30 @@ import (
 	"time"
 
 	pb "github.com/ultipa/ultipa-go-driver/v6/proto"
+	"github.com/ultipa/ultipa-go-driver/v6/types"
 )
 
 // useGraphRE matches a SINGLE `USE GRAPH <ident>` statement (case-insensitive)
 // with optional trailing whitespace and semicolons. Compound queries do not
 // match — see comment in (*QueryService).Gql below.
 var useGraphRE = regexp.MustCompile(`(?i)^\s*USE\s+GRAPH\s+(\S+?)\s*;*\s*$`)
+
+// matchUseGraph is useGraphRE.FindStringSubmatch(query), run only on a query
+// whose first word is USE: the regular expression ran on every query the
+// server answered without a current graph (a graph named per call), about a
+// tenth of the driver's own time on a short query (F42).
+func matchUseGraph(query string) []string {
+	if !hasPrefixFold(strings.TrimLeft(query, " \t\r\n\v\f"), "USE") {
+		return nil
+	}
+	return useGraphRE.FindStringSubmatch(query)
+}
+
+// hasPrefixFold is strings.HasPrefix(strings.ToUpper(s), prefix) for an
+// upper-case ASCII prefix, without copying s.
+func hasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
+}
 
 // QueryService handles query execution operations.
 type QueryService struct {
@@ -120,15 +138,144 @@ func (s *QueryService) Gql(ctx context.Context, query string, config *QueryConfi
 func (s *QueryService) GqlVia(ctx context.Context, qc pb.QueryServiceClient, query string, config *QueryConfig,
 	newParameter func(name string, value interface{}) (*Parameter, error),
 	getDefaultGraph func() string, getTimeout func() int) (*Response, error) {
+	return s.gqlVia(ctx, qc, 0, false, query, config, newParameter, getDefaultGraph, getTimeout)
+}
 
-	ctx = s.ctx.WithSessionMetadata(ctx)
+// GqlViaSession executes a GQL query against an explicit QueryServiceClient using an explicit
+// session ID (e.g., a follower's per-node session for HA follower reads). Unlike Gql/GqlVia, it
+// does not mutate the leader session's cached default graph or metadata.
+func (s *QueryService) GqlViaSession(ctx context.Context, qc pb.QueryServiceClient, sessionID uint64,
+	query string, config *QueryConfig,
+	newParameter func(name string, value interface{}) (*Parameter, error),
+	getDefaultGraph func() string, getTimeout func() int) (*Response, error) {
+	return s.gqlVia(ctx, qc, sessionID, true, query, config, newParameter, getDefaultGraph, getTimeout)
+}
 
-	req, err := s.buildGqlRequest(ctx, query, config, newParameter, getDefaultGraph, getTimeout)
+func (s *QueryService) withQueryTimeout(ctx context.Context, config *QueryConfig, getTimeout func() int) (context.Context, context.CancelFunc) {
+	if config != nil && config.Timeout > 0 {
+		return WithDeadline(ctx, time.Duration(config.Timeout)*time.Second)
+	}
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	d := s.ctx.defaultTimeoutDuration()
+	if d <= 0 && getTimeout != nil {
+		if secs := getTimeout(); secs > 0 {
+			d = time.Duration(secs) * time.Second
+		}
+	}
+	return WithDeadline(ctx, d)
+}
+
+// syncCurrentGraph updates the cached session default graph from the server's
+// authoritative current_graph or, when empty, from USE GRAPH / DROP GRAPH
+// statements in query (handling both single and compound queries).
+func (s *QueryService) syncCurrentGraph(query, serverCurrent string) {
+	if s.ctx == nil || s.ctx.SetDefaultGraph == nil {
+		return
+	}
+	if serverCurrent != "" {
+		s.ctx.SetDefaultGraph(serverCurrent)
+		return
+	}
+	if m := matchUseGraph(query); m != nil {
+		s.ctx.SetDefaultGraph(strings.Trim(m[1], "`\"'"))
+		return
+	}
+	// Handle single or compound DROP GRAPH <self> (e.g. `DROP GRAPH g1` or
+	// `USE GRAPH g1; DROP GRAPH g1`), where the server clears session
+	// DefaultGraph to "" and returns resp.CurrentGraph == "".
+	current := ""
+	if s.ctx.GetDefaultGraph != nil {
+		current = s.ctx.GetDefaultGraph()
+	}
+	sim := current
+	droppedActive := false
+	for _, stmt := range splitGqlStatements(query) {
+		trimmed := strings.TrimSpace(stmt)
+		if trimmed == "" {
+			continue
+		}
+		if m := matchUseGraph(trimmed); m != nil {
+			sim = strings.Trim(m[1], "`\"'")
+			continue
+		}
+		if hasPrefixFold(trimmed, "DROP GRAPH") {
+			rest := strings.TrimSpace(trimmed[len("DROP GRAPH"):])
+			if hasPrefixFold(rest, "IF EXISTS") {
+				rest = strings.TrimSpace(rest[len("IF EXISTS"):])
+			}
+			dropped := strings.Trim(strings.TrimSpace(rest), "`\"'")
+			if dropped != "" && (dropped == sim || (current != "" && dropped == current)) {
+				sim = ""
+				droppedActive = true
+			}
+		}
+	}
+	if droppedActive {
+		s.ctx.SetDefaultGraph(sim)
+	}
+}
+
+// splitGqlStatements splits a GQL query on top-level semicolons outside string
+// literals and backtick-quoted identifiers.
+func splitGqlStatements(query string) []string {
+	var stmts []string
+	var quote byte
+	escaped := false
+	start := 0
+	for i := 0; i < len(query); i++ {
+		c := query[i]
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"', '`':
+			quote = c
+		case ';':
+			stmts = append(stmts, query[start:i])
+			start = i + 1
+		}
+	}
+	stmts = append(stmts, query[start:])
+	return stmts
+}
+
+func (s *QueryService) gqlVia(ctx context.Context, qc pb.QueryServiceClient, sessionID uint64, overrideSession bool,
+	query string, config *QueryConfig,
+	newParameter func(name string, value interface{}) (*Parameter, error),
+	getDefaultGraph func() string, getTimeout func() int) (*Response, error) {
+
+	var rpcCtx context.Context
+	if overrideSession {
+		rpcCtx = s.ctx.WithQuerySessionMetadataFor(ctx, sessionID)
+	} else {
+		rpcCtx = s.ctx.WithQuerySessionMetadata(ctx)
+	}
+
+	req, err := s.buildGqlRequest(rpcCtx, query, config, newParameter, getDefaultGraph, getTimeout)
 	if err != nil {
 		return nil, err
 	}
+	if overrideSession {
+		req.SessionId = sessionID
+	}
 
-	resp, err := qc.Gql(ctx, req)
+	rpcCtx, cancel := s.withQueryTimeout(rpcCtx, config, getTimeout)
+	defer cancel()
+
+	resp, err := qc.Gql(rpcCtx, req)
 	if err != nil {
 		// A result too large for Gql is fetched through GqlStream, but only
 		// for a request that is safe to send again (streamFallbackAllowed).
@@ -140,50 +287,8 @@ func (s *QueryService) GqlVia(ctx context.Context, qc pb.QueryServiceClient, que
 
 	s.ctx.UpdateActivity()
 
-	// Phase 2 dual-source cache update: prefer the server's
-	// authoritative `current_graph` (covers compound queries, multiple
-	// embedded `USE GRAPH`, and last-write-wins) and fall back to the
-	// strict client-side regex for older servers that don't populate
-	// the field. The regex stays in place until the minimum-supported
-	// server version bumps to one that always populates current_graph
-	// (Phase 3, regex deleted at next major).
-	//
-	// Per the server contract, an empty `current_graph` against a
-	// req.GraphName-only query (no session in flight) is also valid —
-	// e.g. unauthenticated/no-RBAC mode where the engine has no
-	// session-scoped notion of "current graph". In that case the regex
-	// path still does the right thing.
-	if resp.CurrentGraph != "" {
-		s.ctx.SetDefaultGraph(resp.CurrentGraph)
-	} else if m := useGraphRE.FindStringSubmatch(query); m != nil {
-		// Compound queries that merely *start* with `USE GRAPH`
-		// (e.g. `USE GRAPH g1; SHOW EDGE_ID STATUS`) must NOT poison
-		// the default-graph state — the previous prefix-match logic
-		// captured everything after `USE GRAPH` (mid-string semicolons
-		// / newlines kept), wrote that as the graph name, and broke
-		// every subsequent gql() call with INVALID_ARGUMENT once the
-		// poisoned name was sent in the gRPC `graph_name` field.
-		s.ctx.SetDefaultGraph(m[1])
-	} else {
-		// Round-21 #5: a successful DROP GRAPH X must clear our cached
-		// default_graph if it pointed at X, otherwise the next RPC keeps
-		// sending graph_name='X' on the wire, the server's
-		// ValidateGraphExists check fails, and unrelated statements
-		// surface a confusing NOT_FOUND. New servers handle this
-		// authoritatively via current_graph (returns "" after self-drop)
-		// — this branch only fires on older servers without the field.
-		trimmed := strings.TrimSpace(query)
-		if strings.HasPrefix(strings.ToUpper(trimmed), "DROP GRAPH") {
-			rest := strings.TrimSpace(trimmed[len("DROP GRAPH"):])
-			if strings.HasPrefix(strings.ToUpper(rest), "IF EXISTS") {
-				rest = strings.TrimSpace(rest[len("IF EXISTS"):])
-			}
-			dropped := strings.Trim(strings.TrimSpace(strings.TrimRight(rest, ";")), "`\"'")
-			current := s.ctx.GetDefaultGraph()
-			if dropped != "" && current != "" && dropped == current {
-				s.ctx.SetDefaultGraph("default")
-			}
-		}
+	if !overrideSession {
+		s.syncCurrentGraph(query, resp.CurrentGraph)
 	}
 
 	return s.convertGqlResponse(resp)
@@ -195,9 +300,12 @@ func (s *QueryService) gqlStreamCollect(ctx context.Context, query string, confi
 	newParameter func(name string, value interface{}) (*Parameter, error),
 	getDefaultGraph func() string, getTimeout func() int) (*Response, error) {
 
+	collectCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	merged := &Response{}
 	first := true
-	err := s.GqlStream(ctx, query, config, func(chunk *Response) error {
+	err := s.GqlStream(collectCtx, query, config, func(chunk *Response) error {
 		if first {
 			merged.Columns = chunk.Columns
 			first = false
@@ -240,14 +348,18 @@ func (s *QueryService) GqlStream(ctx context.Context, query string, config *Quer
 	newParameter func(name string, value interface{}) (*Parameter, error),
 	getDefaultGraph func() string, getTimeout func() int) error {
 
-	ctx = s.ctx.WithSessionMetadata(ctx)
-
-	req, err := s.buildGqlRequest(ctx, query, config, newParameter, getDefaultGraph, getTimeout)
+	baseCtx := s.ctx.WithQuerySessionMetadata(ctx)
+	req, err := s.buildGqlRequest(baseCtx, query, config, newParameter, getDefaultGraph, getTimeout)
 	if err != nil {
 		return err
 	}
 
-	stream, err := s.ctx.QueryClient.GqlStream(ctx, req)
+	timeoutCtx, cancelTimeout := s.withQueryTimeout(baseCtx, config, getTimeout)
+	defer cancelTimeout()
+	streamCtx, cancel := context.WithCancel(timeoutCtx)
+	defer cancel()
+
+	stream, err := s.ctx.QueryClient.GqlStream(streamCtx, req)
 	if err != nil {
 		return err
 	}
@@ -259,6 +371,10 @@ func (s *QueryService) GqlStream(ctx context.Context, query string, config *Quer
 		}
 		if err != nil {
 			return err
+		}
+
+		if !resp.HasMore {
+			s.syncCurrentGraph(query, resp.CurrentGraph)
 		}
 
 		response, err := s.convertGqlResponse(resp)
@@ -279,40 +395,80 @@ func (s *QueryService) GqlStream(ctx context.Context, query string, config *Quer
 func (s *QueryService) Explain(ctx context.Context, query string, config *QueryConfig,
 	newParameter func(name string, value interface{}) (*Parameter, error),
 	getDefaultGraph func() string, getTimeout func() int) (string, error) {
-
-	ctx = s.ctx.WithSessionMetadata(ctx)
-
-	req, err := s.buildGqlRequest(ctx, query, config, newParameter, getDefaultGraph, getTimeout)
+	res, err := s.ExplainWithResult(ctx, query, config, newParameter, getDefaultGraph, getTimeout)
 	if err != nil {
 		return "", err
 	}
+	return res.Plan, nil
+}
 
-	resp, err := s.ctx.QueryClient.Explain(ctx, req)
+// ExplainWithResult returns the execution plan, timing, and warnings for a query.
+func (s *QueryService) ExplainWithResult(ctx context.Context, query string, config *QueryConfig,
+	newParameter func(name string, value interface{}) (*Parameter, error),
+	getDefaultGraph func() string, getTimeout func() int) (*types.ExplainResult, error) {
+
+	rpcCtx := s.ctx.WithSessionMetadata(ctx)
+
+	req, err := s.buildGqlRequest(rpcCtx, query, config, newParameter, getDefaultGraph, getTimeout)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
-	return resp.Plan, nil
+	rpcCtx, cancel := s.withQueryTimeout(rpcCtx, config, getTimeout)
+	defer cancel()
+
+	resp, err := s.ctx.QueryClient.Explain(rpcCtx, req)
+	if err != nil {
+		return nil, err
+	}
+
+	return &types.ExplainResult{
+		Plan:          resp.Plan,
+		Warnings:      append([]string(nil), resp.GetWarnings()...),
+		TimeCostNs:    resp.GetTimeCostNs(),
+		DiskCostNs:    resp.GetDiskCostNs(),
+		ComputeCostNs: resp.GetComputeCostNs(),
+	}, nil
 }
 
 // Profile executes a query with profiling and returns statistics.
 func (s *QueryService) Profile(ctx context.Context, query string, config *QueryConfig,
 	newParameter func(name string, value interface{}) (*Parameter, error),
 	getDefaultGraph func() string, getTimeout func() int) (string, error) {
-
-	ctx = s.ctx.WithSessionMetadata(ctx)
-
-	req, err := s.buildGqlRequest(ctx, query, config, newParameter, getDefaultGraph, getTimeout)
+	res, err := s.ProfileWithResult(ctx, query, config, newParameter, getDefaultGraph, getTimeout)
 	if err != nil {
 		return "", err
 	}
+	return res.Profile, nil
+}
 
-	resp, err := s.ctx.QueryClient.Profile(ctx, req)
+// ProfileWithResult executes a query with profiling and returns statistics, timing, and warnings.
+func (s *QueryService) ProfileWithResult(ctx context.Context, query string, config *QueryConfig,
+	newParameter func(name string, value interface{}) (*Parameter, error),
+	getDefaultGraph func() string, getTimeout func() int) (*types.ProfileResult, error) {
+
+	rpcCtx := s.ctx.WithSessionMetadata(ctx)
+
+	req, err := s.buildGqlRequest(rpcCtx, query, config, newParameter, getDefaultGraph, getTimeout)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
-	return resp.Profile, nil
+	rpcCtx, cancel := s.withQueryTimeout(rpcCtx, config, getTimeout)
+	defer cancel()
+
+	resp, err := s.ctx.QueryClient.Profile(rpcCtx, req)
+	if err != nil {
+		return nil, err
+	}
+
+	return &types.ProfileResult{
+		Profile:       resp.Profile,
+		Warnings:      append([]string(nil), resp.GetWarnings()...),
+		TimeCostNs:    resp.GetTimeCostNs(),
+		DiskCostNs:    resp.GetDiskCostNs(),
+		ComputeCostNs: resp.GetComputeCostNs(),
+	}, nil
 }
 
 // buildGqlRequest builds a GQL request from query and config.
@@ -382,14 +538,16 @@ func (s *QueryService) buildGqlRequest(ctx context.Context, query string, config
 
 // convertGqlResponse converts a proto response to a Response.
 func (s *QueryService) convertGqlResponse(resp *pb.GqlResponse) (*Response, error) {
+	wideCounts := resp.GetWideCounts()
 	rows := make([]*Row, len(resp.Rows))
 	for i, pbRow := range resp.Rows {
 		values := make([]*TypedValue, len(pbRow.Values))
 		for j, pbVal := range pbRow.Values {
 			values[j] = &TypedValue{
-				Type:   PropertyType(pbVal.Type),
-				Data:   pbVal.Data,
-				IsNull: pbVal.IsNull,
+				Type:       PropertyType(pbVal.Type),
+				Data:       pbVal.Data,
+				IsNull:     pbVal.IsNull,
+				WideCounts: wideCounts,
 			}
 		}
 		rows[i] = &Row{Values: values}

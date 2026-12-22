@@ -32,42 +32,112 @@ func TestDeepEdgeCases(t *testing.T) {
 
 	t.Run("LabelHyphen", func(t *testing.T) {
 		clean()
-		testClient.Gql(ctx, "INSERT (:`my-label` {name: 'test'})", cfg)
-		resp, _ := testClient.Gql(ctx, "MATCH (n:`my-label`) RETURN count(n) AS cnt", cfg)
-		cnt, _ := resp.GetByName(resp.Rows[0], "cnt")
-		if fmt.Sprintf("%v", cnt) != "1" {
-			t.Fatalf("Expected 1, got %v", cnt)
+		_, err := testClient.Gql(ctx, "INSERT (:`my-label` {name:'test'})", cfg)
+		if err == nil || !strings.Contains(err.Error(), "label") {
+			t.Fatalf("expected label validation failure: %v", err)
+		}
+		resp, err := testClient.Gql(ctx, "MATCH(n) RETURN count(n) AS cnt", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, e := resp.GetByName(resp.Rows[0], "cnt")
+		if e != nil || fmt.Sprint(v) != "0" {
+			t.Fatalf("rejected label stored rows: %v / %v", v, e)
+		}
+		if _, err = testClient.Gql(ctx, "INSERT (:Valid_label {_id:'valid'})", cfg); err != nil {
+			t.Fatal(err)
+		}
+		resp, err = testClient.Gql(ctx, "MATCH(n:Valid_label) RETURN count(n) AS cnt", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, e = resp.GetByName(resp.Rows[0], "cnt")
+		if e != nil || fmt.Sprint(v) != "1" {
+			t.Fatalf("valid label missing: %v / %v", v, e)
 		}
 	})
 
 	t.Run("LabelSpace", func(t *testing.T) {
 		clean()
-		testClient.Gql(ctx, "INSERT (:`My Label` {name: 'test'})", cfg)
-		resp, _ := testClient.Gql(ctx, "MATCH (n:`My Label`) RETURN count(n) AS cnt", cfg)
-		cnt, _ := resp.GetByName(resp.Rows[0], "cnt")
-		if fmt.Sprintf("%v", cnt) != "1" {
-			t.Fatalf("Expected 1, got %v", cnt)
+		_, err := testClient.Gql(ctx, "INSERT (:`My Label` {name:'test'})", cfg)
+		if err == nil || !strings.Contains(err.Error(), "label") {
+			t.Fatalf("expected label validation failure: %v", err)
+		}
+		resp, err := testClient.Gql(ctx, "MATCH(n) RETURN count(n) AS cnt", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, e := resp.GetByName(resp.Rows[0], "cnt")
+		if e != nil || fmt.Sprint(v) != "0" {
+			t.Fatalf("rejected label stored rows: %v / %v", v, e)
+		}
+		if _, err = testClient.Gql(ctx, "INSERT (:Valid_label {_id:'valid'})", cfg); err != nil {
+			t.Fatal(err)
+		}
+		resp, err = testClient.Gql(ctx, "MATCH(n:Valid_label) RETURN count(n) AS cnt", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, e = resp.GetByName(resp.Rows[0], "cnt")
+		if e != nil || fmt.Sprint(v) != "1" {
+			t.Fatalf("valid label missing: %v / %v", v, e)
 		}
 	})
 
 	t.Run("LabelDot", func(t *testing.T) {
 		clean()
-		testClient.Gql(ctx, "INSERT (:`my.label` {name: 'test'})", cfg)
-		resp, _ := testClient.Gql(ctx, "MATCH (n:`my.label`) RETURN count(n) AS cnt", cfg)
-		cnt, _ := resp.GetByName(resp.Rows[0], "cnt")
-		if fmt.Sprintf("%v", cnt) != "1" {
-			t.Fatalf("Expected 1, got %v", cnt)
+		_, err := testClient.Gql(ctx, "INSERT (:`my.label` {name:'test'})", cfg)
+		if err == nil || !strings.Contains(err.Error(), "label") {
+			t.Fatalf("expected label validation failure: %v", err)
+		}
+		resp, err := testClient.Gql(ctx, "MATCH(n) RETURN count(n) AS cnt", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, e := resp.GetByName(resp.Rows[0], "cnt")
+		if e != nil || fmt.Sprint(v) != "0" {
+			t.Fatalf("rejected label stored rows: %v / %v", v, e)
+		}
+		if _, err = testClient.Gql(ctx, "INSERT (:Valid_label {_id:'valid'})", cfg); err != nil {
+			t.Fatal(err)
+		}
+		resp, err = testClient.Gql(ctx, "MATCH(n:Valid_label) RETURN count(n) AS cnt", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, e = resp.GetByName(resp.Rows[0], "cnt")
+		if e != nil || fmt.Sprint(v) != "1" {
+			t.Fatalf("valid label missing: %v / %v", v, e)
 		}
 	})
 
 	t.Run("EdgeLabelHyphen", func(t *testing.T) {
 		clean()
-		testClient.Gql(ctx, "INSERT (:N {_id: 'sl1'}), (:N {_id: 'sl2'})", cfg)
-		testClient.Gql(ctx, "MATCH (a WHERE id(a)='sl1'), (b WHERE id(b)='sl2') INSERT (a)-[:`has-relation`]->(b)", cfg)
-		resp, _ := testClient.Gql(ctx, "MATCH ()-[e:`has-relation`]->() RETURN count(e) AS cnt", cfg)
-		cnt, _ := resp.GetByName(resp.Rows[0], "cnt")
-		if fmt.Sprintf("%v", cnt) != "1" {
-			t.Fatalf("Expected 1, got %v", cnt)
+		if _, err := testClient.Gql(ctx, "INSERT (:N {_id:'sl1'}), (:N {_id:'sl2'})", cfg); err != nil {
+			t.Fatal(err)
+		}
+		_, err := testClient.Gql(ctx, "MATCH(a:N {_id:'sl1'}),(b:N {_id:'sl2'}) INSERT(a)-[:`has-relation`]->(b)", cfg)
+		if err == nil || !strings.Contains(err.Error(), "label") {
+			t.Fatalf("expected edge label validation failure: %v", err)
+		}
+		resp, err := testClient.Gql(ctx, "MATCH()-[e]->() RETURN count(e) AS cnt", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, e := resp.GetByName(resp.Rows[0], "cnt")
+		if e != nil || fmt.Sprint(v) != "0" {
+			t.Fatalf("invalid edge stored: %v / %v", v, e)
+		}
+		if _, err = testClient.Gql(ctx, "MATCH(a:N {_id:'sl1'}),(b:N {_id:'sl2'}) INSERT(a)-[:Good_relation]->(b)", cfg); err != nil {
+			t.Fatal(err)
+		}
+		resp, err = testClient.Gql(ctx, "MATCH()-[e:Good_relation]->() RETURN count(e) AS cnt", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, e = resp.GetByName(resp.Rows[0], "cnt")
+		if e != nil || fmt.Sprint(v) != "1" {
+			t.Fatalf("valid edge missing: %v / %v", v, e)
 		}
 	})
 

@@ -138,21 +138,21 @@ func TestHarmonicBasic(t *testing.T) {
 		scores[fmt.Sprintf("%v", nid)] = sc.(float64)
 	}
 
-	// Harmonic centrality = sum(1/d(u,v)) for all v != u
-	// Center: distances 1,1,1,1,2,3 → harmonic = 1/1+1/1+1/1+1/1+1/2+1/3 = 4.833
-	// F: distances 3,3,3,3,2,1 → harmonic = 1/3+1/3+1/3+1/3+1/2+1/1 = 2.833
-	expectedCenter := 1.0 + 1.0 + 1.0 + 1.0 + 0.5 + 1.0/3.0 // 4.833
-	expectedF := 1.0/3.0 + 1.0/3.0 + 1.0/3.0 + 1.0/3.0 + 0.5 + 1.0 // 2.833
+	// Normalized harmonic centrality = sum(1/d(u,v))/(N-1).
+	// Center: distances 1,1,1,1,2,3; normalized harmonic = 29/36.
+	// F: distances 3,4,4,4,2,1; normalized harmonic = 31/72.
+	expectedCenter := (4.0 + 0.5 + 1.0/3.0) / 6.0      // 29/36
+	expectedF := (1.0/3.0 + 3.0/4.0 + 0.5 + 1.0) / 6.0 // 31/72
 
 	centerScore := scores[ids[0]]
 	fScore := scores[ids[6]]
 	t.Logf("Center: expected=%.4f, actual=%.4f", expectedCenter, centerScore)
 	t.Logf("F: expected=%.4f, actual=%.4f", expectedF, fScore)
 
-	if math.Abs(centerScore-expectedCenter) > 0.05 {
+	if math.Abs(centerScore-expectedCenter) > 1e-9 {
 		t.Errorf("Center harmonic: expected ~%.4f, got %.4f", expectedCenter, centerScore)
 	}
-	if math.Abs(fScore-expectedF) > 0.05 {
+	if math.Abs(fScore-expectedF) > 1e-9 {
 		t.Errorf("F harmonic: expected ~%.4f, got %.4f", expectedF, fScore)
 	}
 

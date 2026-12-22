@@ -50,7 +50,8 @@ type BeginTransactionResult struct {
 
 // BeginTransaction starts a new transaction.
 func (s *TransactionService) BeginTransaction(ctx context.Context, graphName string, readOnly bool, timeout int) (*BeginTransactionResult, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
 
 	req := &pb.BeginRequest{
 		SessionId: s.ctx.GetSessionID(),
@@ -59,7 +60,7 @@ func (s *TransactionService) BeginTransaction(ctx context.Context, graphName str
 		Timeout:   int32(timeout),
 	}
 
-	resp, err := s.ctx.TransactionClient.Begin(ctx, req)
+	resp, err := s.ctx.TransactionClient.Begin(rpcCtx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -99,14 +100,15 @@ type CommitResult struct {
 // CommitWithResult commits a transaction and returns the server's answer,
 // warnings included.
 func (s *TransactionService) CommitWithResult(ctx context.Context, transactionID uint64) (*CommitResult, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
 
 	req := &pb.CommitRequest{
 		SessionId:     s.ctx.GetSessionID(),
 		TransactionId: transactionID,
 	}
 
-	resp, err := s.ctx.TransactionClient.Commit(ctx, req)
+	resp, err := s.ctx.TransactionClient.Commit(rpcCtx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -123,14 +125,15 @@ func (s *TransactionService) CommitWithResult(ctx context.Context, transactionID
 
 // Rollback aborts a transaction.
 func (s *TransactionService) Rollback(ctx context.Context, transactionID uint64) (bool, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
 
 	req := &pb.RollbackRequest{
 		SessionId:     s.ctx.GetSessionID(),
 		TransactionId: transactionID,
 	}
 
-	resp, err := s.ctx.TransactionClient.Rollback(ctx, req)
+	resp, err := s.ctx.TransactionClient.Rollback(rpcCtx, req)
 	if err != nil {
 		return false, err
 	}
@@ -140,13 +143,14 @@ func (s *TransactionService) Rollback(ctx context.Context, transactionID uint64)
 
 // ListTransactions returns active transactions.
 func (s *TransactionService) ListTransactions(ctx context.Context) ([]*TransactionInfo, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
 
 	req := &pb.ListTransactionsRequest{
 		SessionId: s.ctx.GetSessionID(),
 	}
 
-	resp, err := s.ctx.TransactionClient.ListTransactions(ctx, req)
+	resp, err := s.ctx.TransactionClient.ListTransactions(rpcCtx, req)
 	if err != nil {
 		return nil, err
 	}

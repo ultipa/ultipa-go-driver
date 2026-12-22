@@ -7,9 +7,10 @@ import (
 
 // TypedValue mirrors the main package TypedValue for property conversion.
 type TypedValue struct {
-	Type   PropertyType
-	Data   []byte
-	IsNull bool
+	Type       PropertyType
+	Data       []byte
+	IsNull     bool
+	WideCounts bool
 }
 
 // PropertyType mirrors the main package PropertyType.

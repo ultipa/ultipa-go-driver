@@ -32,7 +32,7 @@ func getEnv(key, defaultValue string) string {
 }
 
 func TestMain(m *testing.M) {
-tos.Setenv("NO_PROXY", "192.168.1.100")
+	os.Setenv("NO_PROXY", "192.168.1.100")
 	config := gqldb.NewConfigBuilder().
 		Hosts(host).
 		Username(username).
@@ -68,7 +68,7 @@ func TestQueryResponseStructure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	response, err := testClient.GQL(ctx, "RETURN 1 AS value", nil)
+	response, err := testClient.Gql(ctx, "RETURN 1 AS value", nil)
 	if err != nil {
 		t.Fatalf("Query failed: %v", err)
 	}
@@ -85,7 +85,7 @@ func TestQueryResponseStructure(t *testing.T) {
 
 	// Verify we can iterate
 	count := 0
-	for row := range response.Rows() {
+	for _, row := range response.Rows {
 		if row == nil {
 			t.Error("Row should not be nil")
 		}
@@ -101,7 +101,7 @@ func TestNodeStructure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	response, err := testClient.GQL(ctx, "MATCH (n) RETURN n LIMIT 1", nil)
+	response, err := testClient.Gql(ctx, "MATCH (n) RETURN n LIMIT 1", nil)
 	if err != nil {
 		t.Fatalf("Query failed: %v", err)
 	}
@@ -152,7 +152,7 @@ func TestEdgeStructure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	response, err := testClient.GQL(ctx, "MATCH ()-[e]->() RETURN e LIMIT 1", nil)
+	response, err := testClient.Gql(ctx, "MATCH ()-[e]->() RETURN e LIMIT 1", nil)
 	if err != nil {
 		t.Fatalf("Query failed: %v", err)
 	}
@@ -185,20 +185,20 @@ func TestEdgeStructure(t *testing.T) {
 	}
 
 	// Verify edge has type
-	if edge.Type == "" {
+	if edge.Label == "" {
 		t.Error("Edge should have a type")
 	}
 
 	// Verify from/to IDs exist
-	if edge.FromID == "" {
+	if edge.FromNodeID == "" {
 		t.Error("Edge should have FromID")
 	}
-	if edge.ToID == "" {
+	if edge.ToNodeID == "" {
 		t.Error("Edge should have ToID")
 	}
 
 	t.Logf("Edge structure verified: ID=%s, Type=%s, From=%s, To=%s",
-		edge.ID, edge.Type, edge.FromID, edge.ToID)
+		edge.ID, edge.Label, edge.FromNodeID, edge.ToNodeID)
 }
 
 // TestPathStructure verifies path data structure.
@@ -206,7 +206,7 @@ func TestPathStructure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	response, err := testClient.GQL(ctx, "MATCH p=(n)-[*1..2]->(m) RETURN p LIMIT 1", nil)
+	response, err := testClient.Gql(ctx, "MATCH p=(n)-[]->{1,2}(m) RETURN p LIMIT 1", nil)
 	if err != nil {
 		t.Fatalf("Query failed: %v", err)
 	}
@@ -284,12 +284,12 @@ func TestSessionIDPropagation(t *testing.T) {
 	defer cancel()
 
 	// Execute multiple queries and verify they use the same session
-	_, err := testClient.GQL(ctx, "RETURN 1", nil)
+	_, err := testClient.Gql(ctx, "RETURN 1", nil)
 	if err != nil {
 		t.Fatalf("First query failed: %v", err)
 	}
 
-	_, err = testClient.GQL(ctx, "RETURN 2", nil)
+	_, err = testClient.Gql(ctx, "RETURN 2", nil)
 	if err != nil {
 		t.Fatalf("Second query failed: %v", err)
 	}
@@ -302,20 +302,19 @@ func TestTransactionIDHandling(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	tx, err := testClient.BeginTransaction(ctx, true) // read-only
+	tx, err := testClient.BeginTransaction(ctx, graph, true, 30) // read-only
 	if err != nil {
 		t.Fatalf("Failed to begin transaction: %v", err)
 	}
 
 	// Execute query within transaction
-	_, err = tx.GQL(ctx, "RETURN 1", nil)
+	_, err = testClient.Gql(ctx, "RETURN 1", &gqldb.QueryConfig{GraphName: graph, TransactionID: tx.ID})
 	if err != nil {
 		t.Fatalf("Transaction query failed: %v", err)
 	}
 
 	// Rollback
-	err = tx.Rollback(ctx)
-	if err != nil {
+	if _, err := testClient.Rollback(ctx, tx.ID); err != nil {
 		t.Fatalf("Transaction rollback failed: %v", err)
 	}
 
@@ -329,7 +328,7 @@ func TestResponseIterationMethods(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	response, err := testClient.GQL(ctx, "RETURN 1 AS a, 2 AS b, 3 AS c", nil)
+	response, err := testClient.Gql(ctx, "RETURN 1 AS a, 2 AS b, 3 AS c", nil)
 	if err != nil {
 		t.Fatalf("Query failed: %v", err)
 	}
@@ -353,7 +352,7 @@ func TestResponseIterationMethods(t *testing.T) {
 
 	// Test iteration
 	count := 0
-	for range response.Rows() {
+	for range response.Rows {
 		count++
 	}
 	if count == 0 {
@@ -380,8 +379,10 @@ func TestTypedValueConversions(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tv := gqldb.NewTypedValue(tt.value)
-			if tv == nil {
+			tv, err := gqldb.NewTypedValue(tt.value)
+			if err != nil {
+				t.Errorf("NewTypedValue(%v): %v", tt.value, err)
+			} else if tv == nil {
 				t.Errorf("NewTypedValue(%v) returned nil", tt.value)
 			}
 		})
@@ -393,7 +394,7 @@ func TestResponseAsMethodsExist(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	response, err := testClient.GQL(ctx, "RETURN 1 AS value", nil)
+	response, err := testClient.Gql(ctx, "RETURN 1 AS value", nil)
 	if err != nil {
 		t.Fatalf("Query failed: %v", err)
 	}

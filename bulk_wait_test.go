@@ -38,6 +38,7 @@ type bulkFake struct {
 	abortFn    func(ctx context.Context, n int) (*pb.AbortBulkImportResponse, error)
 	commitFn   func(n int) (*pb.CommitResponse, error)
 	gqlFn      func(n int, req *pb.GqlRequest) (*pb.GqlResponse, error)
+	beginFn    func(n int) uint64 // the number the nth Begin hands out; nil: 7 + n
 	statusN    int
 	endN       int
 	abortN     int
@@ -105,6 +106,9 @@ func (f *bulkFake) Begin(ctx context.Context, req *pb.BeginRequest) (*pb.BeginRe
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.beginN++
+	if f.beginFn != nil {
+		return &pb.BeginResponse{TransactionId: f.beginFn(f.beginN)}, nil
+	}
 	return &pb.BeginResponse{TransactionId: uint64(7 + f.beginN)}, nil
 }
 

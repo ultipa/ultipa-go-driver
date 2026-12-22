@@ -82,12 +82,6 @@ func closedAddress(t *testing.T) string {
 	return addr
 }
 
-func (p *ConnectionPool) entry(host string) *Connection {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.connections[host]
-}
-
 func TestHealthCheck_ReadyConnectionIsKept(t *testing.T) {
 	addr, _ := startRecorder(t)
 	pool, err := NewConnectionPool(NewConfigBuilder().Hosts(addr).HealthCheckInterval(20 * time.Millisecond).Build())
@@ -170,27 +164,28 @@ func TestRebuiltConnectionCarriesEveryServiceCall(t *testing.T) {
 
 	oneCallEach := func() {
 		t.Helper()
+		ss := client.svcs()
 		calls := []func() error{
-			func() error { _, e := client.sessionClient.Ping(ctx, &pb.PingRequest{}); return e },
-			func() error { _, e := client.queryClient.Gql(ctx, &pb.GqlRequest{}); return e },
-			func() error { _, e := client.graphClient.ListGraphs(ctx, &pb.ListGraphsRequest{}); return e },
+			func() error { _, e := ss.sessionClient.Ping(ctx, &pb.PingRequest{}); return e },
+			func() error { _, e := ss.queryClient.Gql(ctx, &pb.GqlRequest{}); return e },
+			func() error { _, e := ss.graphClient.ListGraphs(ctx, &pb.ListGraphsRequest{}); return e },
 			func() error {
-				_, e := client.transactionClient.ListTransactions(ctx, &pb.ListTransactionsRequest{})
+				_, e := ss.transactionClient.ListTransactions(ctx, &pb.ListTransactionsRequest{})
 				return e
 			},
-			func() error { _, e := client.dataClient.InsertNodes(ctx, &pb.InsertNodesRequest{}); return e },
-			func() error { _, e := client.healthClient.Check(ctx, &pb.HealthCheckRequest{}); return e },
-			func() error { _, e := client.adminClient.GetCacheStats(ctx, &pb.GetCacheStatsRequest{}); return e },
+			func() error { _, e := ss.dataClient.InsertNodes(ctx, &pb.InsertNodesRequest{}); return e },
+			func() error { _, e := ss.healthClient.Check(ctx, &pb.HealthCheckRequest{}); return e },
+			func() error { _, e := ss.adminClient.GetCacheStats(ctx, &pb.GetCacheStatsRequest{}); return e },
 			func() error {
-				_, e := client.bulkImportClient.GetBulkImportStatus(ctx, &pb.GetBulkImportStatusRequest{})
+				_, e := ss.bulkImportClient.GetBulkImportStatus(ctx, &pb.GetBulkImportStatusRequest{})
 				return e
 			},
 			func() error {
-				_, e := client.loaderClient.GetLoaderCapabilities(ctx, &pb.GetLoaderCapabilitiesRequest{})
+				_, e := ss.loaderClient.GetLoaderCapabilities(ctx, &pb.GetLoaderCapabilitiesRequest{})
 				return e
 			},
 			func() error { // a streaming call
-				stream, e := client.queryClient.GqlStream(ctx, &pb.GqlRequest{})
+				stream, e := ss.queryClient.GqlStream(ctx, &pb.GqlRequest{})
 				for e == nil {
 					_, e = stream.Recv()
 				}

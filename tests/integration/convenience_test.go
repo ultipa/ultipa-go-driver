@@ -2132,7 +2132,7 @@ func TestConvenience_Stats_NonexistentGraph(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	_, err := testClient.Stats(ctx)
+	_, err := testClient.Gql(ctx, "RETURN db.stats() AS stats", &gqldb.QueryConfig{GraphName: "nonexistent_graph_xyz_999"})
 	if err == nil {
 		t.Error("expected error for stats on nonexistent graph, got nil")
 	} else {
@@ -2252,8 +2252,7 @@ func TestConvenience_ShowLabels_NonexistentGraph(t *testing.T) {
 	defer cancel()
 
 	// Use a nonexistent graph then try ShowLabels
-	_ = testClient.UseGraph(ctx, "nonexistent_graph_xyz_999")
-	_, err := testClient.ShowLabels(ctx, nil)
+	_, err := testClient.ShowLabels(ctx, &gqldb.QueryConfig{GraphName: "nonexistent_graph_xyz_999"})
 	if err == nil {
 		t.Error("expected error for ShowLabels on nonexistent graph, got nil")
 	} else {

@@ -55,3 +55,19 @@ func TestDayToSecond_MinInt64_RoundTrips(t *testing.T) {
 		t.Errorf("MinInt64 round-trip lost: got %d, want %d", out.Seconds, int64(math.MinInt64))
 	}
 }
+
+func TestDayToSecond_NegativeSubSecondNanos_RoundTrips(t *testing.T) {
+	in := gqldb.DayToSecond{Seconds: 0, Nanoseconds: -500000000}
+	out := roundTripDts(t, in)
+	if out.Seconds != 0 || out.Nanoseconds != -500000000 {
+		t.Errorf("negative sub-second nanos round-trip failed: got %+v, want %+v", out, in)
+	}
+}
+
+func TestDayToSecond_NegativeWithNanos_RoundTrips(t *testing.T) {
+	in := gqldb.DayToSecond{Seconds: -12, Nanoseconds: -345000000}
+	out := roundTripDts(t, in)
+	if out.Seconds != -12 || out.Nanoseconds != -345000000 {
+		t.Errorf("negative seconds+nanos round-trip failed: got %+v, want %+v", out, in)
+	}
+}

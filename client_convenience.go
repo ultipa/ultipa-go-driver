@@ -2,20 +2,95 @@ package gqldb
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/ultipa/ultipa-go-driver/v6/types"
 )
 
-// quoteLabel wraps a name in backticks for safe use in GQL statements.
-// This ensures names containing special characters (spaces, hyphens, dots, colons)
-// are correctly interpreted by the GQL parser.
+// quoteLabel wraps a name in backticks for safe use in GQL statements,
+// escaping embedded backslashes and backticks (server GQL lexer uses
+// backslash escapes inside backtick-quoted identifiers).
 // Label names and property names should be quoted; graph names, index names,
 // and fulltext names should NOT be wrapped in backticks.
 func quoteLabel(name string) string {
-	return "`" + name + "`"
+	escaped := strings.ReplaceAll(name, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, "`", "\\`")
+	return "`" + escaped + "`"
+}
+
+// escapeGqlString escapes a string for safe embedding inside a single-quoted
+// GQL string literal ('...'). Order matters: backslash must be escaped first.
+// Server GQL parser uses C-style escapes (doubled '' is NOT an escape), and
+// literal CR/LF inside single-quoted literals are rejected by the server lexer.
+func escapeGqlString(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `'`, `\'`)
+	s = strings.ReplaceAll(s, "\n", `\n`)
+	s = strings.ReplaceAll(s, "\r", `\r`)
+	s = strings.ReplaceAll(s, "\t", `\t`)
+	return s
+}
+
+// quoteGqlString wraps s in single quotes with C-style GQL escaping.
+func quoteGqlString(s string) string {
+	return "'" + escapeGqlString(s) + "'"
+}
+
+// isSimpleGqlIdentifier reports whether s matches ^[A-Za-z_][A-Za-z0-9_]*$.
+func isSimpleGqlIdentifier(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLetter {
+				return false
+			}
+		} else if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+// formatGqlKey returns key as-is when it is a simple bare identifier
+// (^[A-Za-z_][A-Za-z0-9_]*$), and wraps it with escaped backticks otherwise.
+func formatGqlKey(key string) string {
+	if isSimpleGqlIdentifier(key) {
+		return key
+	}
+	return quoteLabel(key)
+}
+
+// validateGqlIdentifier validates an unquoted GQL DDL identifier (graph name,
+// index name, fulltext name, constraint name, or task ID) before interpolating
+// it into driver-constructed GQL executed via gqlUnchecked.
+func validateGqlIdentifier(kind, name string) error {
+	if name == "" {
+		return fmt.Errorf("invalid %s: must not be empty", kind)
+	}
+	if strings.Contains(name, "//") || strings.Contains(name, "--") ||
+		strings.Contains(name, "/*") || strings.Contains(name, "*/") {
+		return fmt.Errorf("invalid %s %q: contains comment token", kind, name)
+	}
+	for _, r := range name {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return fmt.Errorf("invalid %s %q: contains whitespace or control character", kind, name)
+		}
+		switch r {
+		case ';', '\'', '"', '`', '\\', '(', ')', '{', '}', '[', ']', ',':
+			return fmt.Errorf("invalid %s %q: contains forbidden character %q", kind, name, r)
+		}
+	}
+	return nil
 }
 
 // quoteLabels wraps each label name in backticks and joins them with ", ".
@@ -59,12 +134,18 @@ func labelsContain(labels []string, s string) bool {
 //
 // We must therefore use the brace-less form here.
 func (c *Client) CreateOpenGraph(ctx context.Context, name string, config *QueryConfig) (*Response, error) {
+	if err := validateGqlIdentifier("graph name", name); err != nil {
+		return nil, err
+	}
 	return c.gqlUnchecked(ctx, fmt.Sprintf("CREATE GRAPH %s", name), config)
 }
 
 // CreateClosedGraph creates a new empty closed (schema-enforced) graph.
 // Use CreateNodeLabel/CreateEdgeLabel to add labels after creation.
 func (c *Client) CreateClosedGraph(ctx context.Context, name string, config *QueryConfig) (*Response, error) {
+	if err := validateGqlIdentifier("graph name", name); err != nil {
+		return nil, err
+	}
 	return c.gqlUnchecked(ctx, fmt.Sprintf("CREATE GRAPH %s {}", name), config)
 }
 
@@ -96,14 +177,31 @@ func (c *Client) HasGraph(ctx context.Context, name string) (bool, error) {
 	return false, nil
 }
 
-// AlterGraph renames a graph.
+// AlterGraph renames a graph. If graphName is the session's current default
+// graph, the cached default graph is updated to newName upon success.
 func (c *Client) AlterGraph(ctx context.Context, graphName string, newName string, config *QueryConfig) (*Response, error) {
+	if err := validateGqlIdentifier("graph name", graphName); err != nil {
+		return nil, err
+	}
+	if err := validateGqlIdentifier("graph name", newName); err != nil {
+		return nil, err
+	}
 	gql := fmt.Sprintf("ALTER GRAPH %s RENAME TO %s", graphName, newName)
-	return c.gqlUnchecked(ctx, gql, config)
+	resp, err := c.gqlUnchecked(ctx, gql, config)
+	if err != nil {
+		return nil, err
+	}
+	if c.sessions.GetDefaultGraph() == graphName {
+		c.sessions.SetDefaultGraph(newName)
+	}
+	return resp, nil
 }
 
 // Truncate removes all data from a graph while keeping its structure.
 func (c *Client) Truncate(ctx context.Context, graphName string, config *QueryConfig) (*Response, error) {
+	if err := validateGqlIdentifier("graph name", graphName); err != nil {
+		return nil, err
+	}
 	gql := fmt.Sprintf("TRUNCATE GRAPH %s", graphName)
 	return c.gqlUnchecked(ctx, gql, config)
 }
@@ -215,6 +313,9 @@ func (c *Client) GetEdgeLabel(ctx context.Context, name string, config *QueryCon
 // session's current graph, without modifying session state.
 func (c *Client) CreateNodeLabel(ctx context.Context, name string, props []types.PropertyDef, config *QueryConfig) (*Response, error) {
 	targetGraph := c.resolveTargetGraph(config)
+	if err := validateGqlIdentifier("graph name", targetGraph); err != nil {
+		return nil, err
+	}
 	propStr := buildPropertyDefString(props)
 	gql := fmt.Sprintf("ALTER GRAPH %s ADD NODE { %s (%s) }", targetGraph, quoteLabel(name), propStr)
 	return c.gqlUnchecked(ctx, gql, config)
@@ -226,6 +327,9 @@ func (c *Client) CreateNodeLabel(ctx context.Context, name string, props []types
 // session's current graph, without modifying session state.
 func (c *Client) CreateEdgeLabel(ctx context.Context, name string, props []types.PropertyDef, config *QueryConfig) (*Response, error) {
 	targetGraph := c.resolveTargetGraph(config)
+	if err := validateGqlIdentifier("graph name", targetGraph); err != nil {
+		return nil, err
+	}
 	propStr := buildPropertyDefString(props)
 	gql := fmt.Sprintf("ALTER GRAPH %s ADD EDGE { %s ()-[%s]->() }", targetGraph, quoteLabel(name), propStr)
 	return c.gqlUnchecked(ctx, gql, config)
@@ -234,29 +338,61 @@ func (c *Client) CreateEdgeLabel(ctx context.Context, name string, props []types
 // DropNodeLabel drops a node label from the current graph (closed graph).
 func (c *Client) DropNodeLabel(ctx context.Context, name string, config *QueryConfig) (*Response, error) {
 	targetGraph := c.resolveTargetGraph(config)
+	if err := validateGqlIdentifier("graph name", targetGraph); err != nil {
+		return nil, err
+	}
 	gql := fmt.Sprintf("ALTER GRAPH %s DROP NODE %s", targetGraph, quoteLabel(name))
 	return c.gqlUnchecked(ctx, gql, config)
 }
 
 // DropEdgeLabel drops one or more edge labels from the current graph (closed graph).
 // config is accepted as the first variadic-style parameter; pass nil for defaults.
+// The server grammar accepts one edge label per ALTER GRAPH ... DROP EDGE
+// statement, so multiple names are executed one statement per label.
 func (c *Client) DropEdgeLabel(ctx context.Context, config *QueryConfig, names ...string) (*Response, error) {
 	targetGraph := c.resolveTargetGraph(config)
-	gql := fmt.Sprintf("ALTER GRAPH %s DROP EDGE %s", targetGraph, quoteLabels(names))
-	return c.gqlUnchecked(ctx, gql, config)
+	if err := validateGqlIdentifier("graph name", targetGraph); err != nil {
+		return nil, err
+	}
+	if len(names) == 0 {
+		return &Response{}, nil
+	}
+	var lastResp *Response
+	var totalAffected int64
+	var allWarnings []string
+	for _, name := range names {
+		gql := fmt.Sprintf("ALTER GRAPH %s DROP EDGE %s", targetGraph, quoteLabel(name))
+		resp, err := c.gqlUnchecked(ctx, gql, config)
+		if err != nil {
+			return nil, err
+		}
+		lastResp = resp
+		totalAffected += resp.RowsAffected
+		allWarnings = append(allWarnings, resp.Warnings...)
+	}
+	if len(names) > 1 && lastResp != nil {
+		lastResp.RowsAffected = totalAffected
+		lastResp.Warnings = allWarnings
+	}
+	return lastResp, nil
 }
 
 // CreateLabelIfNotExist creates a label if it does not already exist.
 // Returns (true, nil) if created, (false, nil) if it already existed.
 // Checks membership against the list of labels returned by SHOW LABELS
-// (multi-label groups are treated as set membership).
+// filtered by nodeOrEdge (NODE vs EDGE) so an existing EDGE label does not
+// suppress creating a NODE label of the same name and vice versa.
 func (c *Client) CreateLabelIfNotExist(ctx context.Context, nodeOrEdge types.DBType, name string, props []types.PropertyDef, config *QueryConfig) (bool, error) {
 	labels, err := c.ShowLabels(ctx, config)
 	if err != nil {
 		return false, err
 	}
 
+	targetType := dbTypeToKeyword(nodeOrEdge)
 	for _, l := range labels {
+		if l.Type != "" && !strings.EqualFold(l.Type, targetType) {
+			continue
+		}
 		if labelsContain(l.Labels, name) {
 			return false, nil
 		}
@@ -367,17 +503,43 @@ func (c *Client) CreateProperty(ctx context.Context, nodeOrEdge types.DBType, la
 }
 
 // CreateNodeProperty adds properties to a node label.
+// The server grammar accepts one property per ADD PROPERTY statement, so
+// multiple properties are executed one statement per property.
 func (c *Client) CreateNodeProperty(ctx context.Context, labelName string, props []types.PropertyDef, config *QueryConfig) (*Response, error) {
-	propStr := buildPropertyDefString(props)
-	gql := fmt.Sprintf("ALTER NODE %s ADD PROPERTY %s", quoteLabel(labelName), propStr)
-	return c.gqlUnchecked(ctx, gql, config)
+	return c.addPropertiesLoop(ctx, "NODE", labelName, props, config)
 }
 
 // CreateEdgeProperty adds properties to an edge label.
+// The server grammar accepts one property per ADD PROPERTY statement, so
+// multiple properties are executed one statement per property.
 func (c *Client) CreateEdgeProperty(ctx context.Context, labelName string, props []types.PropertyDef, config *QueryConfig) (*Response, error) {
-	propStr := buildPropertyDefString(props)
-	gql := fmt.Sprintf("ALTER EDGE %s ADD PROPERTY %s", quoteLabel(labelName), propStr)
-	return c.gqlUnchecked(ctx, gql, config)
+	return c.addPropertiesLoop(ctx, "EDGE", labelName, props, config)
+}
+
+func (c *Client) addPropertiesLoop(ctx context.Context, entityKeyword, labelName string, props []types.PropertyDef, config *QueryConfig) (*Response, error) {
+	if len(props) == 0 {
+		return &Response{}, nil
+	}
+	quotedLabel := quoteLabel(labelName)
+	var lastResp *Response
+	var totalAffected int64
+	var allWarnings []string
+	for _, p := range props {
+		propStr := buildPropertyDefString([]types.PropertyDef{p})
+		gql := fmt.Sprintf("ALTER %s %s ADD PROPERTY %s", entityKeyword, quotedLabel, propStr)
+		resp, err := c.gqlUnchecked(ctx, gql, config)
+		if err != nil {
+			return nil, err
+		}
+		lastResp = resp
+		totalAffected += resp.RowsAffected
+		allWarnings = append(allWarnings, resp.Warnings...)
+	}
+	if len(props) > 1 && lastResp != nil {
+		lastResp.RowsAffected = totalAffected
+		lastResp.Warnings = allWarnings
+	}
+	return lastResp, nil
 }
 
 // DropProperty drops properties from a label (node or edge).
@@ -391,16 +553,43 @@ func (c *Client) DropProperty(ctx context.Context, nodeOrEdge types.DBType, labe
 
 // DropNodeProperty drops properties from a node label.
 // config is accepted as a parameter before the variadic propNames; pass nil for defaults.
+// The server grammar accepts one property per DROP PROPERTY statement, so
+// multiple properties are executed one statement per property.
 func (c *Client) DropNodeProperty(ctx context.Context, labelName string, config *QueryConfig, propNames ...string) (*Response, error) {
-	gql := fmt.Sprintf("ALTER NODE %s DROP PROPERTY %s", quoteLabel(labelName), quoteLabels(propNames))
-	return c.gqlUnchecked(ctx, gql, config)
+	return c.dropPropertiesLoop(ctx, "NODE", labelName, config, propNames)
 }
 
 // DropEdgeProperty drops properties from an edge label.
 // config is accepted as a parameter before the variadic propNames; pass nil for defaults.
+// The server grammar accepts one property per DROP PROPERTY statement, so
+// multiple properties are executed one statement per property.
 func (c *Client) DropEdgeProperty(ctx context.Context, labelName string, config *QueryConfig, propNames ...string) (*Response, error) {
-	gql := fmt.Sprintf("ALTER EDGE %s DROP PROPERTY %s", quoteLabel(labelName), quoteLabels(propNames))
-	return c.gqlUnchecked(ctx, gql, config)
+	return c.dropPropertiesLoop(ctx, "EDGE", labelName, config, propNames)
+}
+
+func (c *Client) dropPropertiesLoop(ctx context.Context, entityKeyword, labelName string, config *QueryConfig, propNames []string) (*Response, error) {
+	if len(propNames) == 0 {
+		return &Response{}, nil
+	}
+	quotedLabel := quoteLabel(labelName)
+	var lastResp *Response
+	var totalAffected int64
+	var allWarnings []string
+	for _, propName := range propNames {
+		gql := fmt.Sprintf("ALTER %s %s DROP PROPERTY %s", entityKeyword, quotedLabel, quoteLabel(propName))
+		resp, err := c.gqlUnchecked(ctx, gql, config)
+		if err != nil {
+			return nil, err
+		}
+		lastResp = resp
+		totalAffected += resp.RowsAffected
+		allWarnings = append(allWarnings, resp.Warnings...)
+	}
+	if len(propNames) > 1 && lastResp != nil {
+		lastResp.RowsAffected = totalAffected
+		lastResp.Warnings = allWarnings
+	}
+	return lastResp, nil
 }
 
 // CreatePropertyIfNotExist creates properties on a label if they do not already exist.
@@ -466,6 +655,9 @@ func constraintTarget(nodeOrEdge types.DBType, labelName string) (string, string
 // CreateNotNullConstraint creates a NOT NULL constraint on a property.
 func (c *Client) CreateNotNullConstraint(ctx context.Context, nodeOrEdge types.DBType, labelName string, propName string, config *QueryConfig) (*Response, error) {
 	name := constraintName("nn", nodeOrEdge, labelName, []string{propName})
+	if err := validateGqlIdentifier("constraint name", name); err != nil {
+		return nil, err
+	}
 	pattern, v := constraintTarget(nodeOrEdge, labelName)
 	gql := fmt.Sprintf("CREATE CONSTRAINT %s FOR %s REQUIRE %s.%s IS NOT NULL", name, pattern, v, quoteLabel(propName))
 	return c.gqlUnchecked(ctx, gql, config)
@@ -475,6 +667,9 @@ func (c *Client) CreateNotNullConstraint(ctx context.Context, nodeOrEdge types.D
 // config is accepted as a parameter before the variadic propNames; pass nil for defaults.
 func (c *Client) CreateUniqueConstraint(ctx context.Context, nodeOrEdge types.DBType, labelName string, config *QueryConfig, propNames ...string) (*Response, error) {
 	name := constraintName("uq", nodeOrEdge, labelName, propNames)
+	if err := validateGqlIdentifier("constraint name", name); err != nil {
+		return nil, err
+	}
 	pattern, v := constraintTarget(nodeOrEdge, labelName)
 	props := make([]string, len(propNames))
 	for i, p := range propNames {
@@ -490,13 +685,21 @@ func (c *Client) CreateUniqueConstraint(ctx context.Context, nodeOrEdge types.DB
 
 // DropNotNullConstraint removes a NOT NULL constraint from a property.
 func (c *Client) DropNotNullConstraint(ctx context.Context, nodeOrEdge types.DBType, labelName string, propName string, config *QueryConfig) (*Response, error) {
-	return c.gqlUnchecked(ctx, "DROP CONSTRAINT "+constraintName("nn", nodeOrEdge, labelName, []string{propName}), config)
+	name := constraintName("nn", nodeOrEdge, labelName, []string{propName})
+	if err := validateGqlIdentifier("constraint name", name); err != nil {
+		return nil, err
+	}
+	return c.gqlUnchecked(ctx, "DROP CONSTRAINT "+name, config)
 }
 
 // DropUniqueConstraint removes a UNIQUE constraint from one or more properties.
 // config is accepted as a parameter before the variadic propNames; pass nil for defaults.
 func (c *Client) DropUniqueConstraint(ctx context.Context, nodeOrEdge types.DBType, labelName string, config *QueryConfig, propNames ...string) (*Response, error) {
-	return c.gqlUnchecked(ctx, "DROP CONSTRAINT "+constraintName("uq", nodeOrEdge, labelName, propNames), config)
+	name := constraintName("uq", nodeOrEdge, labelName, propNames)
+	if err := validateGqlIdentifier("constraint name", name); err != nil {
+		return nil, err
+	}
+	return c.gqlUnchecked(ctx, "DROP CONSTRAINT "+name, config)
 }
 
 // =============================================================================
@@ -536,6 +739,9 @@ func (c *Client) ShowEdgeIndex(ctx context.Context, config *QueryConfig) ([]type
 // CreateNodeIndex creates an index on a node label.
 // GQL: CREATE INDEX name ON NODE Label (prop1, prop2(prefixLen))
 func (c *Client) CreateNodeIndex(ctx context.Context, indexName string, labelName string, props []types.IndexProperty, config *QueryConfig) (*Response, error) {
+	if err := validateGqlIdentifier("index name", indexName); err != nil {
+		return nil, err
+	}
 	propStr := buildIndexPropertyString(props)
 	gql := fmt.Sprintf("CREATE INDEX %s ON NODE %s (%s)", indexName, quoteLabel(labelName), propStr)
 	return c.gqlUnchecked(ctx, gql, config)
@@ -543,6 +749,9 @@ func (c *Client) CreateNodeIndex(ctx context.Context, indexName string, labelNam
 
 // CreateEdgeIndex creates an index on an edge label.
 func (c *Client) CreateEdgeIndex(ctx context.Context, indexName string, labelName string, props []types.IndexProperty, config *QueryConfig) (*Response, error) {
+	if err := validateGqlIdentifier("index name", indexName); err != nil {
+		return nil, err
+	}
 	propStr := buildIndexPropertyString(props)
 	gql := fmt.Sprintf("CREATE INDEX %s ON EDGE %s (%s)", indexName, quoteLabel(labelName), propStr)
 	return c.gqlUnchecked(ctx, gql, config)
@@ -550,12 +759,18 @@ func (c *Client) CreateEdgeIndex(ctx context.Context, indexName string, labelNam
 
 // DropNodeIndex drops a node index by name.
 func (c *Client) DropNodeIndex(ctx context.Context, indexName string, config *QueryConfig) (*Response, error) {
+	if err := validateGqlIdentifier("index name", indexName); err != nil {
+		return nil, err
+	}
 	gql := fmt.Sprintf("DROP NODE INDEX %s", indexName)
 	return c.gqlUnchecked(ctx, gql, config)
 }
 
 // DropEdgeIndex drops an edge index by name.
 func (c *Client) DropEdgeIndex(ctx context.Context, indexName string, config *QueryConfig) (*Response, error) {
+	if err := validateGqlIdentifier("index name", indexName); err != nil {
+		return nil, err
+	}
 	gql := fmt.Sprintf("DROP EDGE INDEX %s", indexName)
 	return c.gqlUnchecked(ctx, gql, config)
 }
@@ -597,24 +812,36 @@ func (c *Client) ShowEdgeFulltext(ctx context.Context, config *QueryConfig) ([]t
 // CreateNodeFulltext creates a fulltext index on a node label.
 // GQL: CREATE FULLTEXT name ON NODE Label (prop1, prop2)
 func (c *Client) CreateNodeFulltext(ctx context.Context, indexName string, labelName string, props []string, config *QueryConfig) (*Response, error) {
+	if err := validateGqlIdentifier("fulltext index name", indexName); err != nil {
+		return nil, err
+	}
 	gql := fmt.Sprintf("CREATE FULLTEXT %s ON NODE %s (%s)", indexName, quoteLabel(labelName), quoteLabels(props))
 	return c.gqlUnchecked(ctx, gql, config)
 }
 
 // CreateEdgeFulltext creates a fulltext index on an edge label.
 func (c *Client) CreateEdgeFulltext(ctx context.Context, indexName string, labelName string, props []string, config *QueryConfig) (*Response, error) {
+	if err := validateGqlIdentifier("fulltext index name", indexName); err != nil {
+		return nil, err
+	}
 	gql := fmt.Sprintf("CREATE FULLTEXT %s ON EDGE %s (%s)", indexName, quoteLabel(labelName), quoteLabels(props))
 	return c.gqlUnchecked(ctx, gql, config)
 }
 
 // DropNodeFulltext drops a node fulltext index by name.
 func (c *Client) DropNodeFulltext(ctx context.Context, indexName string, config *QueryConfig) (*Response, error) {
+	if err := validateGqlIdentifier("fulltext index name", indexName); err != nil {
+		return nil, err
+	}
 	gql := fmt.Sprintf("DROP NODE FULLTEXT %s", indexName)
 	return c.gqlUnchecked(ctx, gql, config)
 }
 
 // DropEdgeFulltext drops an edge fulltext index by name.
 func (c *Client) DropEdgeFulltext(ctx context.Context, indexName string, config *QueryConfig) (*Response, error) {
+	if err := validateGqlIdentifier("fulltext index name", indexName); err != nil {
+		return nil, err
+	}
 	gql := fmt.Sprintf("DROP EDGE FULLTEXT %s", indexName)
 	return c.gqlUnchecked(ctx, gql, config)
 }
@@ -635,13 +862,16 @@ func (c *Client) ShowTasks(ctx context.Context, config *QueryConfig) ([]types.Ta
 
 // DeleteTask deletes a task by ID.
 func (c *Client) DeleteTask(ctx context.Context, taskId string, config *QueryConfig) (*Response, error) {
+	if err := validateGqlIdentifier("task ID", taskId); err != nil {
+		return nil, err
+	}
 	gql := fmt.Sprintf("DELETE TASK %s", taskId)
 	return c.gqlUnchecked(ctx, gql, config)
 }
 
 // StopTask stops a running task by ID.
 func (c *Client) StopTask(ctx context.Context, taskId string, config *QueryConfig) (*Response, error) {
-	gql := fmt.Sprintf("STOP TASK %s", taskId)
+	gql := "STOP " + formatGqlValue(taskId)
 	return c.gqlUnchecked(ctx, gql, config)
 }
 
@@ -793,8 +1023,8 @@ func (c *Client) InsertEdgesGql(ctx context.Context, edges []types.EdgeData, con
 			edgePart = fmt.Sprintf("[%s%s]", varName, labelPart)
 		}
 		gql := fmt.Sprintf(
-			"MATCH (src WHERE src._id = '%s'), (dst WHERE dst._id = '%s') %s (src)-%s->(dst) RETURN %s",
-			edge.FromNodeID, edge.ToNodeID, insertKeyword, edgePart, varName)
+			"MATCH (src WHERE src._id = %s), (dst WHERE dst._id = %s) %s (src)-%s->(dst) RETURN %s",
+			quoteGqlString(edge.FromNodeID), quoteGqlString(edge.ToNodeID), insertKeyword, edgePart, varName)
 		resp, err := c.gqlUnchecked(ctx, gql, qc)
 		if err != nil {
 			return nil, err
@@ -831,7 +1061,7 @@ func (c *Client) Top(ctx context.Context) ([]types.ProcessInfo, error) {
 
 // Kill terminates a running query by its query ID.
 func (c *Client) Kill(ctx context.Context, queryId string) (*Response, error) {
-	gql := fmt.Sprintf("KILL '%s'", queryId)
+	gql := "KILL " + quoteGqlString(queryId)
 	return c.gqlUnchecked(ctx, gql, nil)
 }
 
@@ -1010,23 +1240,83 @@ func parseEdgeTypeInfoRows(resp *Response) ([]types.EdgeTypeInfo, error) {
 	return result, nil
 }
 
+func mapStringVal(m map[string]interface{}, key string) string {
+	v, ok := m[key]
+	if !ok || v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return fmt.Sprintf("%v", v)
+}
+
+func formatAlgoParams(v interface{}) string {
+	if v == nil {
+		return ""
+	}
+	if s, ok := v.(string); ok {
+		return s
+	}
+	if b, err := json.Marshal(v); err == nil {
+		return string(b)
+	}
+	return fmt.Sprintf("%v", v)
+}
+
 func parseAlgoInfoRows(resp *Response) ([]types.AlgoInfo, error) {
 	if resp == nil || len(resp.Rows) == 0 {
 		return nil, nil
 	}
 
+	algoIdx := findColumnIndex(resp, "algorithm")
 	nameIdx := findColumnIndex(resp, "name")
+	catIdx := findColumnIndex(resp, "category")
 	descIdx := findColumnIndex(resp, "description")
 	verIdx := findColumnIndex(resp, "version")
+	modesIdx := findColumnIndex(resp, "modes")
 	paramsIdx := findColumnIndex(resp, "parameters")
 
 	result := make([]types.AlgoInfo, 0, len(resp.Rows))
 	for _, row := range resp.Rows {
+		// Current server returns a single column "algorithm" containing a MapValue.
+		if algoIdx >= 0 && algoIdx < len(row.Values) {
+			if raw, err := row.Get(algoIdx); err == nil {
+				if m, ok := raw.(map[string]interface{}); ok {
+					info := types.AlgoInfo{
+						Name:        mapStringVal(m, "name"),
+						Category:    mapStringVal(m, "category"),
+						Version:     mapStringVal(m, "version"),
+						Description: mapStringVal(m, "description"),
+						Modes:       parseLabelsValue(m["modes"]),
+						Parameters:  formatAlgoParams(m["parameters"]),
+					}
+					result = append(result, info)
+					continue
+				}
+			}
+		}
+
+		// Fallback: legacy multi-column format.
+		var modes []string
+		if modesIdx >= 0 && modesIdx < len(row.Values) {
+			if raw, err := row.Get(modesIdx); err == nil {
+				modes = parseLabelsValue(raw)
+			}
+		}
+		var paramsStr string
+		if paramsIdx >= 0 && paramsIdx < len(row.Values) {
+			if raw, err := row.Get(paramsIdx); err == nil {
+				paramsStr = formatAlgoParams(raw)
+			}
+		}
 		info := types.AlgoInfo{
 			Name:        getStringVal(row, nameIdx),
+			Category:    getStringVal(row, catIdx),
 			Description: getStringVal(row, descIdx),
 			Version:     getStringVal(row, verIdx),
-			Parameters:  getStringVal(row, paramsIdx),
+			Modes:       modes,
+			Parameters:  paramsStr,
 		}
 		result = append(result, info)
 	}
@@ -1062,9 +1352,43 @@ func parseIndexInfoRows(resp *Response) ([]types.IndexInfo, error) {
 			TotalCount:   getInt64Val(row, idxTotal),
 			Error:        getStringVal(row, idxError),
 		}
-		if idxPrefix >= 0 {
-			prefixVal := int(getInt64Val(row, idxPrefix))
-			info.PrefixLength = &prefixVal
+		if idxPrefix >= 0 && idxPrefix < len(row.Values) {
+			tv := row.Values[idxPrefix]
+			if tv != nil && !tv.IsNull {
+				raw, err := tv.ToGo()
+				if err == nil && raw != nil {
+					switch v := raw.(type) {
+					case int64:
+						n := int(v)
+						info.PrefixLength = &n
+						info.PrefixLengths = strconv.Itoa(n)
+					case int32:
+						n := int(v)
+						info.PrefixLength = &n
+						info.PrefixLengths = strconv.Itoa(n)
+					case int:
+						n := v
+						info.PrefixLength = &n
+						info.PrefixLengths = strconv.Itoa(n)
+					case uint64:
+						n := int(v)
+						info.PrefixLength = &n
+						info.PrefixLengths = strconv.Itoa(n)
+					case uint32:
+						n := int(v)
+						info.PrefixLength = &n
+						info.PrefixLengths = strconv.Itoa(n)
+					case string:
+						s := strings.TrimSpace(v)
+						if s != "" && !strings.EqualFold(s, "null") {
+							info.PrefixLengths = s
+							if n, perr := strconv.Atoi(s); perr == nil {
+								info.PrefixLength = &n
+							}
+						}
+					}
+				}
+			}
 		}
 		result = append(result, info)
 	}
@@ -1164,6 +1488,62 @@ func parseProcessInfoRows(resp *Response) ([]types.ProcessInfo, error) {
 	return result, nil
 }
 
+func getMapAny(m map[string]interface{}, keys ...string) (interface{}, bool) {
+	for _, k := range keys {
+		if v, ok := m[k]; ok && v != nil {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+func parseInt64Map(v interface{}) map[string]int64 {
+	out := make(map[string]int64)
+	switch m := v.(type) {
+	case map[string]interface{}:
+		for k, val := range m {
+			out[k] = toInt64(val)
+		}
+	case map[string]int64:
+		for k, val := range m {
+			out[k] = val
+		}
+	case map[string]uint64:
+		for k, val := range m {
+			out[k] = int64(val)
+		}
+	}
+	return out
+}
+
+func parseNestedInt64Map(v interface{}) map[string]map[string]int64 {
+	out := make(map[string]map[string]int64)
+	switch m := v.(type) {
+	case map[string]interface{}:
+		for k, val := range m {
+			if inner := parseInt64Map(val); len(inner) > 0 || isMapValue(val) {
+				out[k] = inner
+			}
+		}
+	case map[string]map[string]int64:
+		for k, inner := range m {
+			cp := make(map[string]int64, len(inner))
+			for ik, iv := range inner {
+				cp[ik] = iv
+			}
+			out[k] = cp
+		}
+	}
+	return out
+}
+
+func isMapValue(v interface{}) bool {
+	if v == nil {
+		return false
+	}
+	return reflect.TypeOf(v).Kind() == reflect.Map
+}
+
 func parseGraphStats(resp *Response) (*types.GraphStats, error) {
 	if resp == nil || len(resp.Rows) == 0 {
 		return &types.GraphStats{}, nil
@@ -1193,14 +1573,26 @@ func parseGraphStats(resp *Response) (*types.GraphStats, error) {
 	}
 
 	if m, ok := val.(map[string]interface{}); ok {
-		if v, ok := m["graph_name"]; ok {
+		if v, ok := getMapAny(m, "graphName", "graph_name"); ok {
 			gs.GraphName = fmt.Sprintf("%v", v)
 		}
-		if v, ok := m["node_count"]; ok {
+		if v, ok := getMapAny(m, "nodeCount", "node_count"); ok {
 			gs.NodeCount = toInt64(v)
 		}
-		if v, ok := m["edge_count"]; ok {
+		if v, ok := getMapAny(m, "edgeCount", "edge_count"); ok {
 			gs.EdgeCount = toInt64(v)
+		}
+		if v, ok := getMapAny(m, "labelCounts", "label_counts"); ok {
+			gs.LabelCounts = parseInt64Map(v)
+		}
+		if v, ok := getMapAny(m, "edgeLabelCounts", "edge_label_counts"); ok {
+			gs.EdgeLabelCounts = parseInt64Map(v)
+		}
+		if v, ok := getMapAny(m, "nodePropertyStats", "node_property_stats"); ok {
+			gs.NodePropertyStats = parseNestedInt64Map(v)
+		}
+		if v, ok := getMapAny(m, "edgePropertyStats", "edge_property_stats"); ok {
+			gs.EdgePropertyStats = parseNestedInt64Map(v)
 		}
 	}
 
@@ -1251,7 +1643,7 @@ func buildPropertiesValueString(props map[string]interface{}) string {
 	}
 	parts := make([]string, 0, len(props))
 	for k, v := range props {
-		parts = append(parts, fmt.Sprintf("%s: %s", k, formatGqlValue(v)))
+		parts = append(parts, fmt.Sprintf("%s: %s", formatGqlKey(k), formatGqlValue(v)))
 	}
 	return "{" + strings.Join(parts, ", ") + "}"
 }
@@ -1263,15 +1655,7 @@ func formatGqlValue(v interface{}) string {
 	}
 	switch val := v.(type) {
 	case string:
-		// Order matters: backslash FIRST, then everything else.
-		// Server GQL parser uses C-style escapes; literal LF / CR inside
-		// a `'...'` string are NOT accepted by the server lexer and
-		// surface as "unterminated string literal" parse errors.
-		escaped := strings.ReplaceAll(val, "\\", "\\\\")
-		escaped = strings.ReplaceAll(escaped, "'", "\\'")
-		escaped = strings.ReplaceAll(escaped, "\n", "\\n")
-		escaped = strings.ReplaceAll(escaped, "\r", "\\r")
-		return "'" + escaped + "'"
+		return quoteGqlString(val)
 	case bool:
 		if val {
 			return "TRUE"
@@ -1285,6 +1669,13 @@ func formatGqlValue(v interface{}) string {
 		return fmt.Sprintf("%g", val)
 	case float64:
 		return fmt.Sprintf("%g", val)
+	case types.Decimal:
+		return fmt.Sprintf("CAST(%s AS DECIMAL)", quoteGqlString(val.Value))
+	case *types.Decimal:
+		if val == nil {
+			return "NULL"
+		}
+		return fmt.Sprintf("CAST(%s AS DECIMAL)", quoteGqlString(val.Value))
 	case []interface{}:
 		elems := make([]string, len(val))
 		for i, elem := range val {
@@ -1294,7 +1685,7 @@ func formatGqlValue(v interface{}) string {
 	case map[string]interface{}:
 		kvParts := make([]string, 0, len(val))
 		for mk, mv := range val {
-			kvParts = append(kvParts, fmt.Sprintf("%s: %s", mk, formatGqlValue(mv)))
+			kvParts = append(kvParts, fmt.Sprintf("%s: %s", formatGqlKey(mk), formatGqlValue(mv)))
 		}
 		return "{" + strings.Join(kvParts, ", ") + "}"
 	default:
@@ -1310,11 +1701,11 @@ func formatGqlValue(v interface{}) string {
 		case reflect.Map:
 			kvParts := make([]string, 0, rv.Len())
 			for _, key := range rv.MapKeys() {
-				kvParts = append(kvParts, fmt.Sprintf("%s: %s", key, formatGqlValue(rv.MapIndex(key).Interface())))
+				kvParts = append(kvParts, fmt.Sprintf("%s: %s", formatGqlKey(fmt.Sprint(key.Interface())), formatGqlValue(rv.MapIndex(key).Interface())))
 			}
 			return "{" + strings.Join(kvParts, ", ") + "}"
 		}
-		return fmt.Sprintf("'%v'", v)
+		return quoteGqlString(fmt.Sprintf("%v", v))
 	}
 }
 
@@ -1409,9 +1800,12 @@ func (c *Client) AiGql(ctx context.Context, prompt string, config *QueryConfig) 
 // escapeAiPrompt escapes a prompt so it can be safely embedded in a
 // double-quoted GQL string literal.
 func escapeAiPrompt(prompt string) string {
-	// Order matters: escape backslashes first, then double quotes.
+	// Order matters: escape backslashes first, then quotes and control chars.
 	prompt = strings.ReplaceAll(prompt, `\`, `\\`)
 	prompt = strings.ReplaceAll(prompt, `"`, `\"`)
+	prompt = strings.ReplaceAll(prompt, "\n", `\n`)
+	prompt = strings.ReplaceAll(prompt, "\r", `\r`)
+	prompt = strings.ReplaceAll(prompt, "\t", `\t`)
 	return prompt
 }
 

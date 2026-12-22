@@ -2,6 +2,7 @@ package services
 
 import (
 	"context"
+	"time"
 
 	pb "github.com/ultipa/ultipa-go-driver/v6/proto"
 )
@@ -54,29 +55,32 @@ type Statistics struct {
 	QueryCount       int64
 	AvgQueryLatency  float64
 	PeakQueryLatency float64
+	Warnings         []string
 }
 
 // WarmupParser warms up the parser cache.
 func (s *AdminService) WarmupParser(ctx context.Context, count int) error {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
 
 	req := &pb.WarmupParserRequest{
 		Count: int32(count),
 	}
 
-	_, err := s.ctx.AdminClient.WarmupParser(ctx, req)
+	_, err := s.ctx.AdminClient.WarmupParser(rpcCtx, req)
 	return err
 }
 
 // GetCacheStats retrieves cache statistics.
 func (s *AdminService) GetCacheStats(ctx context.Context, cacheType int32) (*CacheStats, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
 
 	req := &pb.GetCacheStatsRequest{
 		CacheType: CacheTypeToProto(cacheType),
 	}
 
-	resp, err := s.ctx.AdminClient.GetCacheStats(ctx, req)
+	resp, err := s.ctx.AdminClient.GetCacheStats(rpcCtx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -104,25 +108,27 @@ func (s *AdminService) GetCacheStats(ctx context.Context, cacheType int32) (*Cac
 
 // ClearCache clears the specified cache.
 func (s *AdminService) ClearCache(ctx context.Context, cacheType int32) error {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
 
 	req := &pb.ClearCacheRequest{
 		CacheType: CacheTypeToProto(cacheType),
 	}
 
-	_, err := s.ctx.AdminClient.ClearCache(ctx, req)
+	_, err := s.ctx.AdminClient.ClearCache(rpcCtx, req)
 	return err
 }
 
 // GetStatistics retrieves database statistics.
 func (s *AdminService) GetStatistics(ctx context.Context, graphName string) (*Statistics, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
 
 	req := &pb.GetStatisticsRequest{
 		GraphName: graphName,
 	}
 
-	resp, err := s.ctx.AdminClient.GetStatistics(ctx, req)
+	resp, err := s.ctx.AdminClient.GetStatistics(rpcCtx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -131,40 +137,45 @@ func (s *AdminService) GetStatistics(ctx context.Context, graphName string) (*St
 	labelCount := int64(len(resp.LabelCounts))
 
 	return &Statistics{
-		GraphCount:       0,                    // Not available in proto
+		GraphCount:       0, // Not available in proto
 		NodeCount:        int64(resp.NodeCount),
 		EdgeCount:        int64(resp.EdgeCount),
-		PropertyCount:    0,                    // Not available in proto
+		PropertyCount:    0, // Not available in proto
 		LabelCount:       labelCount,
 		LabelCounts:      resp.LabelCounts,
 		EdgeLabelCounts:  resp.EdgeLabelCounts,
-		MemoryUsage:      0,                    // Not available in proto
-		DiskUsage:        0,                    // Not available in proto
-		QueryCount:       0,                    // Not available in proto
-		AvgQueryLatency:  0,                    // Not available in proto
-		PeakQueryLatency: 0,                    // Not available in proto
+		MemoryUsage:      0, // Not available in proto
+		DiskUsage:        0, // Not available in proto
+		QueryCount:       0, // Not available in proto
+		AvgQueryLatency:  0, // Not available in proto
+		PeakQueryLatency: 0, // Not available in proto
+		Warnings:         append([]string(nil), resp.GetWarnings()...),
 	}, nil
 }
 
 // InvalidatePermissionCache invalidates permission cache for a user.
 func (s *AdminService) InvalidatePermissionCache(ctx context.Context, username string) error {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
 
 	req := &pb.InvalidatePermissionCacheRequest{
 		Username: username,
 	}
 
-	_, err := s.ctx.AdminClient.InvalidatePermissionCache(ctx, req)
+	_, err := s.ctx.AdminClient.InvalidatePermissionCache(rpcCtx, req)
 	return err
 }
 
 // CompactResult represents the result of Compact operation.
 type CompactResult struct {
-	Success bool
-	Message string
+	Success  bool
+	Message  string
+	Warnings []string
 }
 
 // Compact triggers manual compaction of the database storage.
+// Compact is a long-running operation and is intentionally not clamped to the
+// default query timeout; callers bound it via ctx when desired.
 func (s *AdminService) Compact(ctx context.Context) (*CompactResult, error) {
 	ctx = s.ctx.WithSessionMetadata(ctx)
 
@@ -176,8 +187,9 @@ func (s *AdminService) Compact(ctx context.Context) (*CompactResult, error) {
 	}
 
 	return &CompactResult{
-		Success: resp.Success,
-		Message: resp.Message,
+		Success:  resp.Success,
+		Message:  resp.Message,
+		Warnings: append([]string(nil), resp.GetWarnings()...),
 	}, nil
 }
 
@@ -189,14 +201,22 @@ type ComputeTopologyResult struct {
 
 // WaitForComputeTopology waits for the computing engine topology to be ready.
 func (s *AdminService) WaitForComputeTopology(ctx context.Context, graphName string, timeoutMs int64) (*ComputeTopologyResult, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	baseCtx := s.ctx.WithSessionMetadata(ctx)
+	var rpcCtx context.Context
+	var cancel context.CancelFunc
+	if timeoutMs > 0 {
+		rpcCtx, cancel = WithDeadline(baseCtx, time.Duration(timeoutMs)*time.Millisecond+5*time.Second)
+	} else {
+		rpcCtx, cancel = s.ctx.WithDefaultTimeout(baseCtx)
+	}
+	defer cancel()
 
 	req := &pb.WaitForComputeTopologyRequest{
 		GraphName: graphName,
 		TimeoutMs: timeoutMs,
 	}
 
-	resp, err := s.ctx.AdminClient.WaitForComputeTopology(ctx, req)
+	resp, err := s.ctx.AdminClient.WaitForComputeTopology(rpcCtx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -262,11 +282,12 @@ type SystemMetrics struct {
 
 // GetSystemMetrics returns system-level metrics (CPU, memory, disk I/O, storage, network).
 func (s *AdminService) GetSystemMetrics(ctx context.Context) (*SystemMetrics, error) {
-	ctx = s.ctx.WithSessionMetadata(ctx)
+	rpcCtx, cancel := s.ctx.WithDefaultTimeout(s.ctx.WithSessionMetadata(ctx))
+	defer cancel()
 
 	req := &pb.GetSystemMetricsRequest{}
 
-	resp, err := s.ctx.AdminClient.GetSystemMetrics(ctx, req)
+	resp, err := s.ctx.AdminClient.GetSystemMetrics(rpcCtx, req)
 	if err != nil {
 		return nil, err
 	}

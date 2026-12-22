@@ -415,74 +415,52 @@ func TestAsPaths_EmptyResult(t *testing.T) {
 }
 
 func TestAsTable_BasicTable(t *testing.T) {
-	tvName, _ := gqldb.NewTypedValue("Alice")
-	tvAge, _ := gqldb.NewTypedValue(int64(30))
-	tvActive, _ := gqldb.NewTypedValue(true)
-
-	resp := gqldb.NewResponse(
-		[]string{"name", "age", "active"},
-		[]*gqldb.Row{
-			gqldb.NewRow([]*gqldb.TypedValue{tvName, tvAge, tvActive}),
-		},
-		1,
-		false,
-		nil,
-		0,
-	)
-
-	// AsTable no longer exists on Response, use column-specific extraction
-	// For now, skip this test or refactor to use AliasResult
-	t.Skip("AsTable requires column-specific extraction with new API")
-	_ = resp  // avoid unused variable
-	var table *gqldb.Table
-	var err error
-	if err != nil {
-		t.Fatalf("AsTable failed: %v", err)
+	names := []string{"name", "age", "active"}
+	values := []interface{}{"Alice", int64(30), true}
+	typed := make([]*gqldb.TypedValue, len(values))
+	for i, v := range values {
+		var err error
+		typed[i], err = gqldb.NewTypedValue(v)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
-
-	if len(table.Headers) != 3 {
-		t.Errorf("expected 3 headers, got %d", len(table.Headers))
-	}
-
-	if table.Headers[0].Name != "name" {
-		t.Errorf("expected header name, got %s", table.Headers[0].Name)
-	}
-
-	if len(table.Rows) != 1 {
-		t.Errorf("expected 1 row, got %d", len(table.Rows))
-	}
-
-	if table.Rows[0][0] != "Alice" {
-		t.Errorf("expected Alice, got %v", table.Rows[0][0])
+	resp := gqldb.NewResponse(names, []*gqldb.Row{gqldb.NewRow(typed)}, 1, false, nil, 0)
+	for i, name := range names {
+		alias, err := resp.Alias(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		table, err := alias.AsTable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(table.Headers) != 1 || table.Headers[0].Name != name {
+			t.Fatalf("alias %s headers=%v", name, table.Headers)
+		}
+		if len(table.Rows) != 1 || len(table.Rows[0]) != 1 || table.Rows[0][0] != values[i] {
+			t.Fatalf("alias %s rows=%v want=%v", name, table.Rows, values[i])
+		}
 	}
 }
 
 func TestAsTable_EmptyResponse(t *testing.T) {
-	resp := gqldb.NewResponse(
-		[]string{"col1", "col2"},
-		nil,
-		0,
-		false,
-		nil,
-		0,
-	)
-
-	// AsTable no longer exists on Response, use column-specific extraction
-	// For now, skip this test or refactor to use AliasResult
-	t.Skip("AsTable requires column-specific extraction with new API")
-	_ = resp  // avoid unused variable
-	var table *gqldb.Table
-	var err error
-	if err != nil {
-		t.Fatalf("AsTable failed: %v", err)
-	}
-
-	if len(table.Headers) != 2 {
-		t.Errorf("expected 2 headers, got %d", len(table.Headers))
-	}
-
-	if len(table.Rows) != 0 {
-		t.Errorf("expected 0 rows, got %d", len(table.Rows))
+	resp := gqldb.NewResponse([]string{"col1", "col2"}, nil, 0, false, nil, 0)
+	for _, name := range resp.Columns {
+		alias, err := resp.Alias(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		table, err := alias.AsTable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(table.Headers) != 1 || table.Headers[0].Name != name {
+			t.Fatalf("alias %s headers=%v", name, table.Headers)
+		}
+		if len(table.Rows) != 0 {
+			t.Fatalf("empty alias %s has rows=%v", name, table.Rows)
+		}
 	}
 }
 

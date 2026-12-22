@@ -25,7 +25,7 @@ import (
 )
 
 var (
-	phase2Probed sync.Once
+	phase2Probed    sync.Once
 	phase2Supported bool
 )
 
@@ -268,6 +268,6 @@ func TestPhase2_DropSelfClearsCache(t *testing.T) {
 		t.Fatalf("DROP GRAPH: %v", err)
 	}
 	if got := currentGraph(testClient); got != "" {
-		t.Errorf("DROP self: cache=%q, want %q", got, "")
+		t.Errorf("DROP self: cache=%q, want empty string", got)
 	}
 }

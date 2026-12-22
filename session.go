@@ -3,6 +3,7 @@ package gqldb
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -25,6 +26,7 @@ type SessionManager struct {
 	session      *Session
 	defaultGraph string // standalone default graph for no-auth mode
 	mu           sync.RWMutex
+	lastTouch    atomic.Int64 // UnixNano of the last UpdateActivity write
 }
 
 // NewSessionManager creates a new session manager.
@@ -60,6 +62,7 @@ func (m *SessionManager) Login(ctx context.Context, sessionID uint64, serverVers
 	}
 
 	m.session = session
+	m.defaultGraph = defaultGraph
 	return session
 }
 
@@ -108,13 +111,29 @@ func (m *SessionManager) IsLoggedIn() bool {
 	return m.session != nil
 }
 
-// UpdateActivity updates the last activity time of the session.
-func (m *SessionManager) UpdateActivity() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// activityGranularity is how often UpdateActivity writes LastActivity.
+const activityGranularity = 100 * time.Millisecond
 
-	if m.session != nil {
-		m.session.LastActivity = time.Now()
+// UpdateActivity updates the last activity time of the session.
+//
+// Every call that gets an answer reports activity. It took the manager's
+// write lock each time, so concurrent calls on one client queued behind it
+// and behind each other's reads of the session id (F42). The time is now
+// written at most every 100 ms, under the session's own lock, which is the
+// one IdleDuration reads it under.
+func (m *SessionManager) UpdateActivity() {
+	now := time.Now()
+	if last := m.lastTouch.Load(); last != 0 && now.UnixNano()-last < int64(activityGranularity) {
+		return
+	}
+	m.lastTouch.Store(now.UnixNano())
+	m.mu.RLock()
+	s := m.session
+	m.mu.RUnlock()
+	if s != nil {
+		s.mu.Lock()
+		s.LastActivity = now
+		s.mu.Unlock()
 	}
 }
 

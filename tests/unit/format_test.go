@@ -209,7 +209,7 @@ func TestFormatAndParseYearToMonth(t *testing.T) {
 func TestFormatAndParseDayToSecond(t *testing.T) {
 	tests := []struct {
 		seconds int64
-		nanos   uint32
+		nanos   int32
 		want    string
 	}{
 		{0, 0, "PT0S"},
@@ -218,6 +218,9 @@ func TestFormatAndParseDayToSecond(t *testing.T) {
 		{90, 0, "PT1M30S"},
 		{-3600, 0, "-PT1H"},
 		{-(86400 + 3600), 0, "-P1DT1H"},
+		{0, -500000000, "-PT0.5S"},
+		{-1, -250000000, "-PT1.25S"},
+		{0, 500000000, "PT0.5S"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.want, func(t *testing.T) {

@@ -3,12 +3,18 @@ package types
 import (
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
+	"math"
 )
 
 // encodeList encodes a list of values into bytes.
 // Binary format: [count:2 uint16LE][TypedValueEntry]...
 // TypedValueEntry: [type:1][isNull:1][dataLen:4 uint32LE][data]
 func encodeList(values []interface{}) (*TypedValue, error) {
+	if len(values) > math.MaxUint16 {
+		return nil, fmt.Errorf("list length %d exceeds maximum uint16 count %d", len(values), math.MaxUint16)
+	}
+
 	var data []byte
 
 	// Write count (2 bytes)
@@ -44,16 +50,45 @@ func encodeTypedValueEntry(tv *TypedValue) []byte {
 	return result
 }
 
+// isValidBinaryList reports whether data matches the exact binary list wire layout:
+// [count:2 uint16LE][TypedValueEntry]... where every entry's header and payload
+// fit within data and the entries consume data completely.
+func isValidBinaryList(data []byte) bool {
+	if len(data) < 2 {
+		return false
+	}
+	count := int(binary.LittleEndian.Uint16(data[0:2]))
+	offset := 2
+	for i := 0; i < count; i++ {
+		if offset+6 > len(data) {
+			return false
+		}
+		if data[offset+1] > 1 {
+			return false
+		}
+		dataLen := uint64(binary.LittleEndian.Uint32(data[offset+2 : offset+6]))
+		if dataLen > uint64(len(data)-(offset+6)) {
+			return false
+		}
+		offset += 6 + int(dataLen)
+	}
+	return offset == len(data)
+}
+
 // decodeList decodes a list from bytes.
-// Supports both JSON format (e.g., "[1,2,3]") and binary format.
-// Binary format: [count:2 uint16LE][TypedValueEntry]...
-func decodeList(data []byte) ([]interface{}, error) {
+// Supports binary format (2-byte narrow or 4-byte wide) and, in narrow mode
+// only, legacy JSON format (e.g., "[1,2,3]").
+// Binary format: [count:2|4 LE][TypedValueEntry]...
+func decodeList(data []byte, wide bool) ([]interface{}, error) {
 	if len(data) == 0 {
 		return nil, nil
 	}
 
-	// Check if data is JSON format (starts with '[')
-	if data[0] == '[' {
+	// Skip legacy JSON 0x5B ('[') fallback whenever wide is true so a 4-byte
+	// binary list of length 91 (0x5B 0x00 0x00 0x00) is never misparsed as JSON.
+	// In narrow mode, binary lists whose length satisfies count%256 == 91 begin
+	// with '[' too; prefer exact binary framing over JSON.
+	if !wide && data[0] == '[' && !isValidBinaryList(data) {
 		var result []interface{}
 		if err := json.Unmarshal(data, &result); err != nil {
 			return nil, err
@@ -61,18 +96,33 @@ func decodeList(data []byte) ([]interface{}, error) {
 		return result, nil
 	}
 
-	// Binary format: [count:2 uint16LE][TypedValueEntry]...
-	if len(data) < 2 {
+	hdr := countHeaderSize(wide)
+	if len(data) < hdr {
+		if wide {
+			return nil, fmt.Errorf("truncated wide list count (len %d)", len(data))
+		}
 		return nil, nil
 	}
 
-	count := int(binary.LittleEndian.Uint16(data[0:2]))
-	offset := 2
+	count, offset, err := readCount(data, 0, wide, "list")
+	if err != nil {
+		return nil, err
+	}
 
-	result := make([]interface{}, 0, count)
+	capN, err := guardCount(count, len(data)-offset, 6, wide, "list")
+	if err != nil {
+		return nil, err
+	}
+	result := make([]interface{}, 0, capN)
 
-	for i := 0; i < count && offset < len(data); i++ {
-		tv, tvLen := decodeTypedValueEntry(data, offset)
+	for i := uint32(0); i < count; i++ {
+		if !wide && offset >= len(data) {
+			break
+		}
+		tv, tvLen, err := decodeTypedValueEntryWide(data, offset, wide)
+		if err != nil {
+			return nil, err
+		}
 		if tvLen == 0 {
 			break
 		}
@@ -91,6 +141,10 @@ func decodeList(data []byte) ([]interface{}, error) {
 // encodeMap encodes a map into bytes.
 // Binary format: [count:2][keyLen:2][key][TVE]...
 func encodeMap(m map[string]interface{}) (*TypedValue, error) {
+	if len(m) > math.MaxUint16 {
+		return nil, fmt.Errorf("map length %d exceeds maximum uint16 count %d", len(m), math.MaxUint16)
+	}
+
 	var data []byte
 
 	// Write count (2 bytes)
@@ -101,6 +155,9 @@ func encodeMap(m map[string]interface{}) (*TypedValue, error) {
 	for k, v := range m {
 		// Write key (length-prefixed with 2 bytes)
 		keyBytes := []byte(k)
+		if len(keyBytes) > math.MaxUint16 {
+			return nil, fmt.Errorf("map key length %d exceeds maximum uint16 length %d", len(keyBytes), math.MaxUint16)
+		}
 		keyLenBytes := make([]byte, 2)
 		binary.LittleEndian.PutUint16(keyLenBytes, uint16(len(keyBytes)))
 		data = append(data, keyLenBytes...)
@@ -118,27 +175,51 @@ func encodeMap(m map[string]interface{}) (*TypedValue, error) {
 }
 
 // decodeMap decodes a map from bytes.
-// Binary format: [count:2][keyLen:2][key][TVE]...
-func decodeMap(data []byte) (map[string]interface{}, error) {
-	if len(data) < 2 {
+// Binary format:
+//   - wide=false: [count:2][keyLen:2][key][TVE]...
+//   - wide=true:  [count:4][keyLen:4][key][TVE]...
+func decodeMap(data []byte, wide bool) (map[string]interface{}, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	hdr := countHeaderSize(wide)
+	if len(data) < hdr {
+		if wide {
+			return nil, fmt.Errorf("truncated wide map count (len %d)", len(data))
+		}
 		return nil, nil
 	}
 
-	count := int(binary.LittleEndian.Uint16(data[0:2]))
-	offset := 2
+	count, offset, err := readCount(data, 0, wide, "map")
+	if err != nil {
+		return nil, err
+	}
 
-	result := make(map[string]interface{})
+	capN, err := guardCount(count, len(data)-offset, hdr+6, wide, "map")
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string]interface{}, capN)
 
-	for i := 0; i < count && offset < len(data); i++ {
+	for i := uint32(0); i < count; i++ {
+		if !wide && offset >= len(data) {
+			break
+		}
 		// Read key
-		key, keyLen := decodeString(data, offset)
+		key, keyLen, err := decodeStringWide(data, offset, wide)
+		if err != nil {
+			return nil, err
+		}
 		if keyLen == 0 {
 			break
 		}
 		offset += keyLen
 
 		// Read value as TypedValueEntry
-		tv, tvLen := decodeTypedValueEntry(data, offset)
+		tv, tvLen, err := decodeTypedValueEntryWide(data, offset, wide)
+		if err != nil {
+			return nil, err
+		}
 		if tvLen == 0 {
 			break
 		}
@@ -156,6 +237,10 @@ func decodeMap(data []byte) (map[string]interface{}, error) {
 
 // encodeSet encodes a set of values into bytes (same format as list).
 func encodeSet(values Set) (*TypedValue, error) {
+	if len(values) > math.MaxUint16 {
+		return nil, fmt.Errorf("set length %d exceeds maximum uint16 count %d", len(values), math.MaxUint16)
+	}
+
 	var data []byte
 
 	// Write count (2 bytes)
@@ -175,8 +260,8 @@ func encodeSet(values Set) (*TypedValue, error) {
 }
 
 // decodeSet decodes a set from bytes (same format as list).
-func decodeSet(data []byte) (Set, error) {
-	list, err := decodeList(data)
+func decodeSet(data []byte, wide bool) (Set, error) {
+	list, err := decodeList(data, wide)
 	if err != nil {
 		return nil, err
 	}

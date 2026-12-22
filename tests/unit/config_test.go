@@ -22,8 +22,13 @@ func TestDefaultConfig(t *testing.T) {
 		t.Errorf("expected default max recv size 64MB, got %d", config.MaxRecvSize)
 	}
 
-	if config.PoolSize != 10 {
-		t.Errorf("expected default pool size 10, got %d", config.PoolSize)
+	// The pool size is real since F42: one connection per CPU, at most 8
+	// (it was a stored 10 that opened nothing).
+	if want := gqldb.DefaultPoolSize(); config.PoolSize != want {
+		t.Errorf("expected default pool size %d, got %d", want, config.PoolSize)
+	}
+	if want := gqldb.DefaultPoolSize(); want < 1 || want > 8 {
+		t.Errorf("default pool size %d outside 1..8", want)
 	}
 
 	if config.HealthCheckInterval != 30*time.Second {

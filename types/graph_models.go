@@ -1,5 +1,11 @@
 package types
 
+import (
+	"encoding/json"
+	"fmt"
+	"strconv"
+)
+
 // Node represents a node in the graph database.
 //
 // `_id` and `_uuid` semantics (gqldb 6.1.147+):
@@ -76,8 +82,43 @@ type ExportedEdge struct {
 // GqldbError represents a database error (referenced from errors package).
 type GqldbError struct {
 	Code    int
+	CodeStr string
 	Message string
 	Cause   error
+}
+
+// UnmarshalJSON decodes a PROPERTY_TYPE_ERROR JSON payload, accepting either a
+// string "code" (current server format, e.g. "PROPERTY_TYPE_ERROR") or a
+// numeric "code" (legacy format, e.g. 1001).
+func (e *GqldbError) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Code    json.RawMessage `json:"code"`
+		Message string          `json:"message"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	e.Message = raw.Message
+	e.Code = 0
+	e.CodeStr = ""
+	if len(raw.Code) == 0 || string(raw.Code) == "null" {
+		return nil
+	}
+	var numCode int
+	if err := json.Unmarshal(raw.Code, &numCode); err == nil {
+		e.Code = numCode
+		e.CodeStr = strconv.Itoa(numCode)
+		return nil
+	}
+	var strCode string
+	if err := json.Unmarshal(raw.Code, &strCode); err == nil {
+		e.CodeStr = strCode
+		if n, perr := strconv.Atoi(strCode); perr == nil {
+			e.Code = n
+		}
+		return nil
+	}
+	return fmt.Errorf("gqldb: invalid error code JSON %s", string(raw.Code))
 }
 
 // Error implements the error interface.

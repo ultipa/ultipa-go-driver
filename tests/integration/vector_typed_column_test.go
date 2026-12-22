@@ -33,23 +33,16 @@ func TestVectorElementTypeNotEnforced(t *testing.T) {
 
 	cfg := &gqldb.QueryConfig{GraphName: graphName}
 
-	// Element type NOT enforced: float values are accepted.
-	if _, err := testClient.Gql(ctx,
-		"INSERT (n:A {embedding: ai.vector([0.12, 0.45, 0.78])}) RETURN n", cfg); err != nil {
-		t.Fatalf("float insert into VECTOR(3, INTEGER) should be accepted (element type ignored), got: %v", err)
+	if _, err := testClient.Gql(ctx, "INSERT (n:A {embedding: ai.vector([0.12, 0.45, 0.78])}) RETURN n", cfg); err == nil || !strings.Contains(err.Error(), "VECTOR") {
+		t.Fatalf("invalid INTEGER vector must be rejected: %v", err)
 	}
-
-	// Stored as float, not coerced to integer.
-	resp, err := testClient.Gql(ctx, "MATCH (n:A) RETURN n.embedding AS e", cfg)
-	if err != nil || resp.RowCount != 1 {
-		t.Fatalf("read back failed: err=%v rows=%d", err, resp.RowCount)
+	r, err := testClient.Gql(ctx, "MATCH (n:A) RETURN n", cfg)
+	if err != nil || r.RowCount != 0 {
+		t.Fatalf("rejected write stored a node: %v", err)
 	}
-	val, err := resp.GetByName(resp.Rows[0], "e")
-	if err != nil {
-		t.Fatalf("GetByName(e) failed: %v", err)
-	}
-	if s := fmt.Sprintf("%v", val); !strings.Contains(s, "0.1") {
-		t.Errorf("expected float value ~0.12 stored unchanged, got %q", s)
+	r, err = testClient.Gql(ctx, "INSERT (n:A {embedding: ai.vector([1, 2, 3])}) RETURN n", cfg)
+	if err != nil || r.RowCount != 1 {
+		t.Fatalf("valid INTEGER vector failed: %v", err)
 	}
 
 	// Dimension IS enforced: wrong length is rejected.
